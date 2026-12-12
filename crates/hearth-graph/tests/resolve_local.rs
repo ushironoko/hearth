@@ -17,7 +17,10 @@ fn import(kind: ImportKind, name: &str) -> RawImport {
 }
 
 fn seed(root: &Path, file: &str) -> String {
-    let path = root.join(file);
+    let mut path = root.to_path_buf();
+    for component in file.split('/') {
+        path.push(component);
+    }
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, "").unwrap();
     path.to_str().unwrap().to_owned()
