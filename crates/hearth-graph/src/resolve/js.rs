@@ -506,19 +506,37 @@ fn resolver_options(
         .into_iter()
         .filter(|condition| condition != "import" && condition != "require")
         .collect();
+    // TypeScript projects often spell relative imports with the emitted extension.
+    // Prefer a literal runtime file and only probe enabled source extensions.
+    let extension_alias = [
+        (".js", &[".ts", ".tsx"][..]),
+        (".jsx", &[".tsx"]),
+        (".mjs", &[".mts"]),
+        (".cjs", &[".cts"]),
+    ]
+    .into_iter()
+    .filter_map(|(emitted, sources)| {
+        let mut candidates = vec![emitted.to_owned()];
+        candidates.extend(
+            extensions
+                .iter()
+                .filter(|ext| sources.contains(&ext.as_str()))
+                .cloned(),
+        );
+        (candidates.len() > 1).then(|| (emitted.to_owned(), candidates))
+    })
+    .collect();
     let import_options = ResolveOptions {
-        tsconfig: tsconfig.clone(),
+        tsconfig,
         condition_names: family_conditions("import", &common_conditions),
-        extensions: extensions.clone(),
+        extensions,
+        extension_alias,
         symlinks: resolve_symlinks,
         ..ResolveOptions::default()
     };
     let require_options = ResolveOptions {
-        tsconfig,
         condition_names: family_conditions("require", &common_conditions),
-        extensions,
-        symlinks: resolve_symlinks,
-        ..ResolveOptions::default()
+        ..import_options.clone()
     };
     (import_options, require_options, configured_tsconfig)
 }
