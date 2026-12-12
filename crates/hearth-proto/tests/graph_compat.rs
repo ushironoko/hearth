@@ -435,7 +435,7 @@ fn frozen_graph_vocabularies_serialize_exactly() {
         "property",
         "heading",
     ];
-    const EDGE_KINDS: [&str; 7] = [
+    const EDGE_KINDS: [&str; 9] = [
         "import",
         "reexport",
         "dynamic",
@@ -443,6 +443,8 @@ fn frozen_graph_vocabularies_serialize_exactly() {
         "tsrequire",
         "use",
         "mod",
+        "include",
+        "source",
     ];
     const LANGUAGES: [&str; 19] = [
         "rust",

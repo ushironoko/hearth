@@ -99,6 +99,37 @@ pub trait Resolve: Send + Sync {
     fn clear_cache(&self);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Js,
+    Rust,
+    Local,
+}
+
+impl Family {
+    fn language(language: &str) -> Option<Self> {
+        match language {
+            "rust" => Some(Self::Rust),
+            "typescript" | "tsx" | "javascript" | "jsx" | "vue" => Some(Self::Js),
+            "c" | "cpp" | "python" | "haskell" | "java" | "ruby" | "bash" | "php" | "lua"
+            | "zig" => Some(Self::Local),
+            _ => None,
+        }
+    }
+
+    fn import(kind: ImportKind) -> Self {
+        use ImportKind::*;
+        match kind {
+            RustUse | RustMod => Self::Rust,
+            EsStatic | EsReexport | EsDynamic | CommonJs | TsImportRequire => Self::Js,
+            CInclude | CSystemInclude | PythonImport | PythonFrom | HaskellImport | JavaImport
+            | RubyRequire | RubyRelative | ShellSource | PhpInclude | LuaRequire | ZigImport => {
+                Self::Local
+            }
+        }
+    }
+}
+
 /// Resolvers available for each supported language family.
 #[derive(Default)]
 pub struct ResolverSet {
@@ -106,17 +137,36 @@ pub struct ResolverSet {
     pub js: Option<Box<dyn Resolve>>,
     /// Resolver for Rust imports.
     pub rust: Option<Box<dyn Resolve>>,
+    /// Best-effort resolver for local files and convention-based module paths.
+    pub local: Option<Box<dyn Resolve>>,
 }
 
 impl ResolverSet {
+    fn get(&self, family: Family) -> Option<&dyn Resolve> {
+        match family {
+            Family::Js => self.js.as_deref(),
+            Family::Rust => self.rust.as_deref(),
+            Family::Local => self.local.as_deref(),
+        }
+    }
+
+    pub(crate) fn is_live(&self, language: Option<&str>, imports: &[RawImport]) -> bool {
+        let Some(language) = language else {
+            return false;
+        };
+        if let Some(family) = Family::language(language) {
+            return self.get(family).is_some();
+        }
+        !imports.is_empty()
+            && imports
+                .iter()
+                .all(|raw| self.get(Family::import(raw.kind)).is_some())
+    }
+
     /// Return the baseline completeness for a registered language name.
     #[must_use]
     pub fn baseline_completeness(&self, language: &str) -> ResolutionCompleteness {
-        let resolver = match language {
-            "rust" => self.rust.as_deref(),
-            "typescript" | "tsx" | "javascript" | "jsx" | "vue" => self.js.as_deref(),
-            _ => None,
-        };
+        let resolver = Family::language(language).and_then(|family| self.get(family));
         resolver.map_or(
             ResolutionCompleteness::Complete,
             Resolve::baseline_completeness,
@@ -125,10 +175,7 @@ impl ResolverSet {
 
     /// Dispatch an import to its language-specific resolver.
     pub fn resolve(&self, from_file: &str, import: &RawImport) -> ResolutionOutcome {
-        let resolver = match import.kind {
-            ImportKind::RustUse | ImportKind::RustMod => self.rust.as_deref(),
-            _ => self.js.as_deref(),
-        };
+        let resolver = self.get(Family::import(import.kind));
 
         resolver.map_or_else(unsupported, |resolver| resolver.resolve(from_file, import))
     }
@@ -139,6 +186,9 @@ impl ResolverSet {
             resolver.clear_cache();
         }
         if let Some(resolver) = &self.rust {
+            resolver.clear_cache();
+        }
+        if let Some(resolver) = &self.local {
             resolver.clear_cache();
         }
     }
@@ -157,5 +207,7 @@ fn unsupported() -> ResolutionOutcome {
 
 #[cfg(feature = "resolve-js")]
 pub mod js;
+#[cfg(feature = "resolve-local")]
+pub mod local;
 #[cfg(feature = "resolve-rust")]
 pub mod rust;

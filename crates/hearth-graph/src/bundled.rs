@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use tree_sitter::Language;
 
+use crate::imports::{modules, scripts};
 use crate::{ImportKind, ImportSpec, LanguageRegistry, LanguageSpec};
 
 const JAVASCRIPT_IMPORTS_QUERY: &str = include_str!("../queries/javascript/imports.scm");
@@ -123,35 +124,40 @@ impl LanguageRegistry {
             &["go"],
             Cow::Borrowed(tree_sitter_go::TAGS_QUERY),
         ));
-        registry.register(language_spec(
+        registry.register(language_spec_with_imports(
             "python",
             tree_sitter_python::LANGUAGE.into(),
             &["py"],
             Cow::Borrowed(tree_sitter_python::TAGS_QUERY),
+            Some(ImportSpec::Custom(modules::python)),
         ));
-        registry.register(language_spec(
+        registry.register(language_spec_with_imports(
             "ruby",
             tree_sitter_ruby::LANGUAGE.into(),
             &["rb", "rake", "gemspec"],
             Cow::Borrowed(tree_sitter_ruby::TAGS_QUERY),
+            Some(ImportSpec::Custom(scripts::ruby)),
         ));
-        registry.register(language_spec(
+        registry.register(language_spec_with_imports(
             "c",
             tree_sitter_c::LANGUAGE.into(),
             &["c", "h"],
             Cow::Borrowed(tree_sitter_c::TAGS_QUERY),
+            Some(ImportSpec::Custom(modules::c)),
         ));
-        registry.register(language_spec(
+        registry.register(language_spec_with_imports(
             "cpp",
             tree_sitter_cpp::LANGUAGE.into(),
             &["cpp", "cc", "cxx", "hpp", "hxx"],
             Cow::Borrowed(tree_sitter_cpp::TAGS_QUERY),
+            Some(ImportSpec::Custom(modules::c)),
         ));
-        registry.register(language_spec(
+        registry.register(language_spec_with_imports(
             "java",
             tree_sitter_java::LANGUAGE.into(),
             &["java"],
             Cow::Borrowed(tree_sitter_java::TAGS_QUERY),
+            Some(ImportSpec::Custom(modules::java)),
         ));
         registry.register(language_spec(
             "csharp",
@@ -159,35 +165,42 @@ impl LanguageRegistry {
             &["cs"],
             Cow::Borrowed(include_str!("../queries/c_sharp/tags.scm")),
         ));
-        registry.register(language_spec(
+        registry.register(language_spec_with_imports(
             "zig",
             tree_sitter_zig::LANGUAGE.into(),
             &["zig"],
             Cow::Borrowed(include_str!("../queries/zig/tags.scm")),
+            Some(ImportSpec::Custom(scripts::zig)),
         ));
-        registry.register(language_spec(
+        registry.register(language_spec_with_imports(
             "bash",
             tree_sitter_bash::LANGUAGE.into(),
             &["sh", "bash", "zsh"],
             Cow::Borrowed(include_str!("../queries/bash/tags.scm")),
+            Some(ImportSpec::Custom(scripts::bash)),
         ));
-        registry.register(language_spec_merging_adjacent_definitions(
-            "haskell",
-            tree_sitter_haskell::LANGUAGE.into(),
-            &["hs", "lhs"],
-            Cow::Borrowed(include_str!("../queries/haskell/tags.scm")),
-        ));
-        registry.register(language_spec(
+        registry.register(
+            language_spec_merging_adjacent_definitions(
+                "haskell",
+                tree_sitter_haskell::LANGUAGE.into(),
+                &["hs", "lhs"],
+                Cow::Borrowed(include_str!("../queries/haskell/tags.scm")),
+            )
+            .with_imports(ImportSpec::Custom(modules::haskell)),
+        );
+        registry.register(language_spec_with_imports(
             "lua",
             tree_sitter_lua::LANGUAGE.into(),
             &["lua"],
             Cow::Borrowed(tree_sitter_lua::TAGS_QUERY),
+            Some(ImportSpec::Custom(scripts::lua)),
         ));
-        registry.register(language_spec(
+        registry.register(language_spec_with_imports(
             "php",
             tree_sitter_php::LANGUAGE_PHP.into(),
             &["php"],
             Cow::Borrowed(tree_sitter_php::TAGS_QUERY),
+            Some(ImportSpec::Custom(scripts::php)),
         ));
         registry.register(language_spec(
             "swift",
@@ -368,7 +381,14 @@ mod tests {
             assert!(registry.supports_imports(Path::new(path)), "{path}");
         }
 
-        for path in ["main.go", "style.css", "Makefile"] {
+        for path in [
+            "main.go",
+            "App.swift",
+            "app.cs",
+            "README.md",
+            "style.css",
+            "Makefile",
+        ] {
             assert!(!registry.supports_imports(Path::new(path)), "{path}");
         }
     }

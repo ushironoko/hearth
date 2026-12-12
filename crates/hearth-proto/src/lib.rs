@@ -1074,10 +1074,10 @@ pub struct GraphDepEdge {
     pub to_node_id: Option<String>,
     /// Frozen lowercase target vocabulary: `path` or `external`.
     pub to_kind: String,
-    /// Import specifier exactly as written in the source.
+    /// Literal or syntax-normalized import specifier.
     pub specifier: String,
-    /// Frozen lowercase edge vocabulary: `import`, `reexport`, `dynamic`,
-    /// `require`, `tsrequire`, `use`, or `mod`. Edge kinds travel as plain
+    /// Lowercase edge vocabulary: `import`, `reexport`, `dynamic`,
+    /// `require`, `tsrequire`, `use`, `mod`, `include`, or `source`. Edge kinds travel as plain
     /// strings so future additions do not break old clients.
     pub kind: String,
     /// 1-based source line containing the dependency.
@@ -1090,7 +1090,7 @@ pub struct GraphDepEdge {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphUnresolvedImport {
-    /// Import specifier exactly as written in the source.
+    /// Literal or syntax-normalized import specifier.
     pub specifier: String,
     /// 1-based source line containing the import.
     pub line: u64,

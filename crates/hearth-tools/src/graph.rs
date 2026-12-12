@@ -18,7 +18,8 @@ use hearth_graph::{
     CancelSignal, FileAnalysis, FileSymbols, ImportKind, JsResolveOptions, LanguageRegistry,
     MAX_SYMBOLS_PER_FILE, ParserPool, RawImport, ResolutionCompleteness, ResolutionOutcome,
     Resolve, Resolved, ResolverSet, RustResolveOptions, Symbol, SymbolIndex, SymbolKind,
-    UnresolvedReason, analyze_source, js_resolver, js_resolver_preserving_symlinks, rust_resolver,
+    UnresolvedReason, analyze_source, js_resolver, js_resolver_preserving_symlinks, local_resolver,
+    rust_resolver,
 };
 use hearth_proto::{
     ErrorKind, GraphBasisEntry, GraphCoverage, GraphDefinitionsResult, GraphDepEdge,
@@ -2663,6 +2664,14 @@ fn import_kind(kind: ImportKind) -> &'static str {
         ImportKind::TsImportRequire => "tsrequire",
         ImportKind::RustUse => "use",
         ImportKind::RustMod => "mod",
+        ImportKind::CInclude | ImportKind::CSystemInclude | ImportKind::PhpInclude => "include",
+        ImportKind::PythonImport
+        | ImportKind::PythonFrom
+        | ImportKind::JavaImport
+        | ImportKind::HaskellImport
+        | ImportKind::ZigImport => "import",
+        ImportKind::RubyRequire | ImportKind::RubyRelative | ImportKind::LuaRequire => "require",
+        ImportKind::ShellSource => "source",
     }
 }
 
@@ -3461,6 +3470,9 @@ fn root_resolvers_with_js(
     };
     ResolverSet {
         js: Some(js),
+        local: Some(local_resolver(
+            lexical_normalize(root).as_deref().unwrap_or(root),
+        )),
         rust: Some(rust_resolver(RustResolveOptions {
             crate_roots: rust_crate_roots.to_vec(),
         })),

@@ -16,7 +16,8 @@ policy.
 - incremental `ModuleGraph` dependency, reverse-dependency, and neighborhood
   queries with `Exact` or `Approximate` guarantees
 - JavaScript/TypeScript resolution through `oxc_resolver`
-- best-effort Rust module resolution
+- best-effort Rust module resolution and local dependency resolution for
+  C, C++, Python, Ruby, Java, Haskell, Zig, shell scripts, Lua, and PHP
 - cancellation-aware parallel index construction through a host-provided
   `SourceLoader`
 
@@ -41,7 +42,7 @@ assert!(symbols.iter().any(|symbol| symbol.name == "main"));
 ```
 
 The default feature set includes the bundled languages, filesystem loader, and
-both resolver implementations. A host can disable defaults and inject its own
+all three resolver implementations. A host can disable defaults and inject its own
 grammar:
 
 ```rust
@@ -64,10 +65,37 @@ registry.register(
 | `fs` | yes | `FsLoader` implementation for direct filesystem indexing |
 | `resolve-js` | yes | JavaScript and TypeScript resolution through `oxc_resolver` |
 | `resolve-rust` | yes | Best-effort Rust module resolution |
+| `resolve-local` | yes | Best-effort local file and module resolution |
 
 `resolve-rust` deliberately reports partial completeness. Exact Rust resolution
 requires Cargo target metadata and a module declaration tree that can model
 `cfg`, `#[path]`, macros, and inline modules.
+
+### Local dependency resolution
+
+Use `ResolverSet { local: Some(local_resolver(absolute_root)), ..Default::default() }`
+for these languages. Hearth's built-in graph adapter enables it automatically.
+The resolver probes a bounded set of paths without scanning directories or
+running build tools. All outcomes are `Partial`, including files with no
+recognized imports. Dynamic expressions, runtime search paths, build flags and
+package-manager configuration are not evaluated.
+
+| Extensions | Static references | Candidate locations |
+| --- | --- | --- |
+| `.c` `.h` `.cpp` `.cc` `.cxx` `.hpp` `.hxx` | `#include "..."`, `#include <...>` | Importer's directory (quoted only), `include/`, project root |
+| `.py` | `import`, `from … import …`, aliases and relative modules | Packages (`__init__.py`) and `.py` files under root, `src/`, or importer; relative dots select the base directory |
+| `.rb` `.rake` `.gemspec` | `require`, `require_relative` | `lib/`, root and importer, or just importer for relative paths; optional `.rb` |
+| `.java` | Single-type and explicit static imports, not wildcards | `src/main/java/`, `src/test/java/`, `src/`, root |
+| `.hs` `.lhs` | Module imports, including `qualified` | `.hs` and `.lhs` under `src/`, root or importer |
+| `.zig` | `@import` | Relative `.zig` files; named modules are external |
+| `.sh` `.bash` `.zsh` | `source`, `.` | Importer's directory |
+| `.lua` | `require` | `<module>.lua` or `<module>/init.lua` under root or importer |
+| `.php` | `include`, `require`, `_once` variants, simple `__DIR__` joins | Importer's directory |
+
+A Python `from` import emits a normalized specifier for each member and tries
+that submodule before its parent. Import spans still point at the original
+source. Missing local files remain unresolved; module names without a local
+match are treated as external.
 
 Resolver config reads use no-follow opens and opened-handle validation on Unix
 and Windows. Targets without a secure no-follow primitive fail closed instead

@@ -31,6 +31,8 @@ pub use parse::ParserPool;
 pub use resolve::js::{
     JsResolveOptions, js_resolver, js_resolver_preserving_symlinks, js_resolver_with_fs,
 };
+#[cfg(feature = "resolve-local")]
+pub use resolve::local::local_resolver;
 #[cfg(feature = "resolve-rust")]
 pub use resolve::rust::{RustResolveOptions, rust_resolver};
 pub use resolve::{

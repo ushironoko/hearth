@@ -37,6 +37,10 @@ Three surfaces, one core:
 - **Daemon + CLI** — `hearthd` (a resident server) and the thin `hearth` client,
   talking length-prefixed msgpack over a Unix socket.
 
+Dependency queries cover **30 extensions**: JavaScript/TypeScript, Vue and
+Rust, plus [best-effort local imports](crates/hearth-graph/README.md#local-dependency-resolution)
+for C/C++, Python, Ruby, Java, Haskell, Zig, shell scripts, Lua and PHP.
+
 Native Rust and N-API integrations also expose an integration-only hint
 (`graph_prefetch` in Rust, `graphPrefetch` in JavaScript) for warming explicit
 observed files plus their direct in-root imports. It performs no directory walk

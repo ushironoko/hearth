@@ -403,6 +403,15 @@ resolution would require Cargo target metadata plus a declaration-tree model
 for inline modules, `#[path]`, `cfg`, macros, and `mod` ambiguity; that remains
 future work.
 
+The [local resolver](../crates/hearth-graph/README.md#local-dependency-resolution)
+handles static imports in C/C++, Python, Ruby, Java, Haskell, Zig, shell scripts,
+Lua and PHP. It shares the same `Partial` baseline and preserves lexical paths
+for the adapter's root and symlink handling. A fixed set of probes replaces any
+build-system or runtime discovery; missing candidates preceding a match are
+tracked so a later sweep can redirect existing edges. Both graph queries and
+dependency prefetch use this resolver. The edge kinds `include` and `source`
+represent includes and shell sourcing respectively.
+
 Node IDs are `<path-prefix>@<xxh3-hex>`. For indexed nodes the prefix is the
 root-relative path and the hash is the xxh3 of the file content. A stub node
 (`indexed == false`) whose content hash is unknown uses the

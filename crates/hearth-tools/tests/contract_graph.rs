@@ -1646,6 +1646,147 @@ fn dependency_edges_expose_joinable_node_ids_and_discriminate_external_targets()
 }
 
 #[test]
+fn local_imports_connect_both_directions_for_every_supported_extension() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let cases = [
+        ("a.c", "#include \"util.h\"", "util.h", "include"),
+        ("a.h", "#include <api.h>", "include/api.h", "include"),
+        ("a.cpp", "#include \"util.hpp\"", "util.hpp", "include"),
+        ("a.cc", "#include \"util.hpp\"", "util.hpp", "include"),
+        ("a.cxx", "#include \"util.hpp\"", "util.hpp", "include"),
+        ("a.hpp", "#include \"util.hpp\"", "util.hpp", "include"),
+        ("a.hxx", "#include \"util.hpp\"", "util.hpp", "include"),
+        ("pkg/a.py", "from . import util", "pkg/util.py", "import"),
+        ("a.rb", "require 'util'", "lib/util.rb", "require"),
+        (
+            "a.rake",
+            "require_relative 'lib/util'",
+            "lib/util.rb",
+            "require",
+        ),
+        (
+            "a.gemspec",
+            "require_relative 'lib/util'",
+            "lib/util.rb",
+            "require",
+        ),
+        (
+            "a.zig",
+            "const util = @import(\"util.zig\");",
+            "util.zig",
+            "import",
+        ),
+        ("a.sh", ". ./util.sh", "util.sh", "source"),
+        ("a.bash", "source 'util.sh'", "util.sh", "source"),
+        ("a.zsh", "source util.sh", "util.sh", "source"),
+        (
+            "a.lua",
+            "local u = require('lib.util')",
+            "lib/util/init.lua",
+            "require",
+        ),
+        (
+            "a.php",
+            "<?php require_once __DIR__ . '/util.php';",
+            "util.php",
+            "include",
+        ),
+        (
+            "A.hs",
+            "import qualified Lib.Util",
+            "src/Lib/Util.hs",
+            "import",
+        ),
+        ("B.lhs", "> import Lib.Util", "src/Lib/Util.hs", "import"),
+        (
+            "A.java",
+            "import lib.Util;",
+            "src/main/java/lib/Util.java",
+            "import",
+        ),
+    ];
+    for (path, source, target, _) in cases {
+        seed(&root, path, &format!("{source}\n"));
+        seed(&root, target, "");
+    }
+    let eng = engine(&root);
+    for (path, _, target, kind) in cases {
+        let importer = abs(&root, path);
+        let target = abs(&root, target);
+        let result = graph(
+            &eng,
+            &params(
+                &root,
+                GraphOp::Deps {
+                    path: importer.clone(),
+                    depth: 1,
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(result.meta.guarantee, GraphGuarantee::Approximate, "{path}");
+        let GraphOutput::Deps(deps) = result.output else {
+            panic!("expected deps")
+        };
+        assert_eq!(deps.edges.len(), 1, "{path}: {deps:?}");
+        let edge = &deps.edges[0];
+        assert_eq!(edge.to, target, "{path}");
+        assert_eq!(edge.kind, kind, "{path}");
+        assert_eq!(edge.guarantee, GraphGuarantee::Approximate);
+        let reverse = graph(
+            &eng,
+            &params(
+                &root,
+                GraphOp::Rdeps {
+                    path: target,
+                    depth: 1,
+                    verify: false,
+                },
+            ),
+        )
+        .unwrap();
+        let GraphOutput::Rdeps(reverse) = reverse.output else {
+            panic!("expected rdeps")
+        };
+        assert!(
+            reverse
+                .importers
+                .iter()
+                .any(|entry| entry.node.path == importer
+                    && entry.guarantee == GraphGuarantee::Approximate),
+            "{path}: {reverse:?}"
+        );
+    }
+}
+
+#[test]
+fn local_prefetch_and_sweep_track_new_higher_priority_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let importer = seed(&root, "src/main.c", "#include \"util.h\"\n");
+    let fallback = seed(&root, "include/util.h", "#include \"deep.h\"\n");
+    seed(&root, "include/deep.h", "");
+    let eng = engine(&root);
+    let prefetched = graph_prefetch(
+        &eng,
+        &GraphPrefetchParams::new(root.display().to_string(), vec![importer.clone()]),
+    )
+    .unwrap();
+    assert_eq!(prefetched.targets_warmed, 1);
+    let query = params(
+        &root,
+        GraphOp::Deps {
+            path: importer,
+            depth: 1,
+        },
+    );
+    assert_eq!(dep_targets(&graph(&eng, &query).unwrap()), [fallback]);
+    let local = seed(&root, "src/util.h", "");
+    assert_eq!(dep_targets(&graph(&eng, &query).unwrap()), [local]);
+}
+
+#[test]
 fn rust_only_root_resolves_mod_edges_with_best_effort_edges_and_approximate_guarantee() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
