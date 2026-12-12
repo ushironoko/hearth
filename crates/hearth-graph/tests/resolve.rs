@@ -31,6 +31,41 @@ fn resolves_relative_import_with_extension_probing() {
     assert_eq!(outcome.resolved, Resolved::Path(compact_path(&expected)));
 }
 
+#[test]
+fn emitted_extensions_fall_back_to_typescript_sources_without_shadowing_js() {
+    let fixture = Fixture::new();
+    let importer = fixture.write("src/app.ts", "");
+    let resolver = js_resolver(JsResolveOptions::default());
+    for (request, source, kind) in [
+        ("./util.js", "util.ts", ImportKind::EsStatic),
+        ("./view.js", "view.tsx", ImportKind::EsStatic),
+        ("./view.jsx", "view.tsx", ImportKind::EsStatic),
+        ("./esm.mjs", "esm.mts", ImportKind::EsStatic),
+        ("./legacy.cjs", "legacy.cts", ImportKind::CommonJs),
+    ] {
+        let expected = fixture.write(&format!("src/{source}"), "");
+        let outcome = resolver.resolve(path_str(&importer), &raw_import(request, kind));
+        assert_eq!(outcome.resolved, Resolved::Path(compact_path(&expected)));
+    }
+
+    let import = raw_import("./util.js", ImportKind::EsStatic);
+    let js_only = js_resolver(JsResolveOptions {
+        extensions: vec![".js".into()],
+        ..JsResolveOptions::default()
+    });
+    assert_eq!(
+        js_only.resolve(path_str(&importer), &import).resolved,
+        Resolved::Unresolved(UnresolvedReason::NotFound)
+    );
+
+    let js = fixture.write("src/util.js", "");
+    resolver.clear_cache();
+    assert_eq!(
+        resolver.resolve(path_str(&importer), &import).resolved,
+        Resolved::Path(compact_path(&js))
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn js_resolution_can_preserve_symlink_target_spelling_for_discovery() {
