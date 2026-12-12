@@ -113,19 +113,24 @@ to four handlers per connection and sends one reply at a time. New handlers
 wait while replies drain. Do not make handlers depend on later requests on
 the same channel. `serveEngine`'s `maxResultBytes` option defaults to 128 MiB
 per success payload (raw `Buffer` bytes or V8-serialized value, excluding the
-IPC envelope). This bounds writes, not the memory a handler or serializer can
-allocate. Limit inputs and outputs in custom handlers as well.
+IPC envelope). Results are size-checked when the handler finishes. Structured
+values are serialized then, and raw buffers waiting behind another reply are
+copied so later mutations cannot change the response. This bounds writes, not
+the memory a handler or serializer can allocate. Limit inputs and outputs in
+custom handlers as well.
 
 `resultUnavailable` means the handler **completed** but its result exceeded
 the limit or could not be serialized or decoded. A mutation may already have
 committed: check the outcome before retrying.
 
-Pre-aborted calls reject with `cancelled` without sending. Later aborts skip
-queued work or signal the running handler and wait for its actual outcome;
-cancellation cannot undo a commit. On Node versions with `events.addAbortListener`,
-other listeners cannot suppress the notification. Older Node versions use a
-regular abort listener. The child's channel keeps Node alive only while
-requests are pending.
+Pre-aborted calls reject with `cancelled` without sending. An abort during
+argument serialization follows the request only if sending it succeeded.
+Cancelling queued work drops its arguments and queues a `cancelled` reply
+without waiting for a handler slot. Running handlers are signalled and the
+client waits for their actual outcome; cancellation cannot undo a commit.
+On Node versions with `events.addAbortListener`, other listeners cannot
+suppress the notification. Older Node versions use a regular abort listener.
+The child's channel keeps Node alive only while requests are pending.
 
 `server.close()` or `client.close()` disconnects the dedicated channel without
 killing the child or disposing the engine. Disconnect aborts outstanding parent

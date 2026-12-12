@@ -5,6 +5,7 @@ import { EventEmitter, getEventListeners, once } from "node:events";
 import * as events from "node:events";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { deserialize } from "node:v8";
 import { run, tempDir, test } from "./harness.mjs";
 
 const entry = new URL(process.env.HEARTH_ENTRY ?? "../index.js", import.meta.url);
@@ -90,6 +91,19 @@ const scenarios = {
     assert.equal(await other, "not cancelled");
   },
 
+  async cancelDuringSend({ runTool }) {
+    const failed = new AbortController();
+    await assert.rejects(runTool("wait", {
+      get value() { failed.abort(); return () => {}; },
+    }, failed.signal));
+    assert.equal(getEventListeners(failed.signal, "abort").length, 0);
+
+    const controller = new AbortController();
+    assert.equal(await runTool("wait", {
+      get value() { controller.abort(); return 42; },
+    }, controller.signal), "cleanup complete");
+  },
+
   async limit({ runTool }) {
     const calls = Array.from({ length: 64 }, (_, i) => runTool("echo", i));
     await assert.rejects(runTool("echo", -1), { code: "busy" });
@@ -144,7 +158,7 @@ if (process.argv[2] === "--child") {
     const timeout = setTimeout(() => child.kill("SIGKILL"), 15_000);
     try {
       const server = serveEngine(child, engine, options);
-      onServe?.(server);
+      onServe?.(server, child);
       assert.deepEqual(await once(child, "exit"), [0, null], scenario);
       assert.equal(child.listenerCount("message"), 0);
     } finally {
@@ -192,23 +206,87 @@ if (process.argv[2] === "--child") {
     assert.equal(calls, 4);
   });
 
-  test("a stalled send holds handler slots and queued cancellations skip execution", async () => {
-    // Control flush callbacks directly: don't depend on a particular OS pipe capacity.
+  // Control flush callbacks directly: don't depend on a particular OS pipe capacity.
+  function stalledPeer() {
     const writes = [];
-    const started = [];
     const peer = Object.assign(new EventEmitter(), {
       connected: true, channel: {},
       send(frame, callback) { writes.push({ frame, callback }); return false; },
       disconnect() { this.connected = false; },
     });
+    return { peer, writes };
+  }
+
+  test("queued cancellation replies even when all four handlers are blocked", async () => {
+    const { peer, writes } = stalledPeer();
+    const started = [];
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const server = serveEngine(peer, engine, { tools: {
+      wait: (id) => { started.push(id); return gate; },
+    } });
+    for (let id = 1; id <= 6; id++) {
+      peer.emit("message", { hearth: "tool", name: "wait", id, params: id });
+    }
+    peer.emit("message", { hearth: "cancel", id: 5 });
+    peer.emit("message", { hearth: "cancel", id: 5 });
+    assert.equal(writes.length, 1);
+    const { frame, callback } = writes.shift();
+    assert.equal(frame.id, 5);
+    assert.equal(frame.error.code, "cancelled");
+    callback(null);
+    assert.deepEqual(started, [1, 2, 3, 4]);
+    release();
+    await Promise.resolve();
+    for (let id = 1; id <= 4; id++) {
+      const write = writes.shift();
+      assert.equal(write.frame.id, id);
+      write.callback(null);
+    }
+    assert.deepEqual(started, [1, 2, 3, 4, 6]);
+    server.close();
+  });
+
+  test("queued replies snapshot buffers and objects and check size at completion", async () => {
+    const { peer, writes } = stalledPeer();
+    const bytes = Buffer.from("original");
+    const object = { text: "original" };
+    let inspected = 0;
+    const oversized = { get text() { inspected++; return "x".repeat(256); } };
+    const values = [null, bytes, object, oversized];
+    const server = serveEngine(peer, engine, { maxResultBytes: 64, tools: {
+      read: async (id) => values[id - 1],
+    } });
+    for (let id = 1; id <= 4; id++) {
+      peer.emit("message", { hearth: "tool", name: "read", id, params: id });
+    }
+    await Promise.resolve();
+    assert.equal(inspected, 1);
+    bytes.fill(0);
+    object.text = "changed";
+    assert.equal(writes.length, 1);
+    writes.shift().callback(null);
+    assert.equal(writes[0].frame.value.toString(), "original");
+    writes.shift().callback(null);
+    assert.deepEqual(deserialize(writes[0].frame.value), { text: "original" });
+    writes.shift().callback(null);
+    assert.equal(writes[0].frame.error.code, "resultUnavailable");
+    assert.equal(inspected, 1);
+    writes.shift().callback(null);
+    server.close();
+  });
+
+  test("a stalled send holds handler slots and queued cancellations skip execution", async () => {
+    const { peer, writes } = stalledPeer();
+    const started = [];
     const server = serveEngine(peer, engine, { tools: {
       read: async (id) => { started.push(id); return Buffer.alloc(1024); },
     } });
     for (let id = 1; id <= 12; id++) {
       peer.emit("message", { hearth: "tool", name: "read", id, params: id });
     }
-    peer.emit("message", { hearth: "cancel", id: 5 });
     await Promise.resolve();
+    peer.emit("message", { hearth: "cancel", id: 5 });
     assert.deepEqual(started, [1, 2, 3, 4]);
     for (let id = 1; id <= 5; id++) {
       assert.equal(writes.length, 1);
@@ -247,6 +325,22 @@ if (process.argv[2] === "--child") {
       state: async () => state,
       release: async () => release(),
     } });
+  });
+
+  test("abort during serialization follows a sent request, never a failed clone", async () => {
+    const frames = [];
+    await check("cancelDuringSend", { tools: {
+      async wait({ value }, signal) {
+        assert.equal(value, 42);
+        await once(signal, "abort");
+        return "cleanup complete";
+      },
+    } }, (_, child) => {
+      const record = ({ hearth, id }) => frames.push([hearth, id]);
+      child.on("message", record);
+      child.once("exit", () => child.off("message", record));
+    });
+    assert.deepEqual(frames, [["tool", 2], ["cancel", 2]]);
   });
 
   test("bounds outstanding requests and reuses settled slots", () =>

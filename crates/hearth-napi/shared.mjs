@@ -97,15 +97,24 @@ function openChannel(peer, receive, cleanup) {
   return { send, close };
 }
 
-// Frame structured results once so the measured bytes are exactly what we
-// send, even with getters. Native byte reads already have a known size.
-function resultFrame(id, value, maxResultBytes) {
-  const encoded = !Buffer.isBuffer(value);
-  const payload = encoded ? serialize(value) : value;
-  if (payload.byteLength > maxResultBytes) {
-    return { hearth: "error", id, error: encodeError(resultUnavailable("exceeded the IPC byte limit")) };
+function errorFrame(id, error) {
+  return { hearth: "error", id, error: encodeError(error) };
+}
+
+// Snapshot results at completion, not when a slow peer finally drains.
+// For immediate writes Node copies raw buffers synchronously in send().
+function resultFrame(id, value, maxResultBytes, queued) {
+  try {
+    const encoded = !Buffer.isBuffer(value);
+    const payload = encoded ? serialize(value) : value;
+    if (payload.byteLength > maxResultBytes) {
+      return errorFrame(id, resultUnavailable("exceeded the IPC byte limit"));
+    }
+    const bytes = queued && !encoded ? Buffer.from(payload) : payload;
+    return { hearth: "result", id, value: bytes, encoded };
+  } catch {
+    return errorFrame(id, resultUnavailable("could not be serialized"));
   }
-  return { hearth: "result", id, value: payload, encoded };
 }
 
 export function serveEngine(child, engine, {
@@ -120,66 +129,74 @@ export function serveEngine(child, engine, {
   }
   const handlers = new Map(Object.entries(tools));
   const active = new Map();
-  const waiting = [];
+  const waiting = new Map();
   const replies = [];
   let running = 0;
   const { send, close } = openChannel(child, receive, () => {
-    waiting.length = replies.length = 0;
+    waiting.clear();
+    replies.length = 0;
     for (const controller of active.values()) controller?.abort();
     active.clear();
   });
 
-  // Hold a slot through the send callback, not just handler completion. One
-  // write at a time even when send() returns true; a slow reader stops new
-  // handlers without retrying a frame that Node has already accepted.
+  // No new handlers while a reply is queued or in transit. The active ID
+  // stays reserved until the send callback, even when send() returns true.
   function drain() {
-    while (!replies.length && running < maxRunning && waiting.length) {
+    while (!replies.length && running < maxRunning && waiting.size) {
+      const [id, job] = waiting.entries().next().value;
+      waiting.delete(id);
       running++;
-      void execute(waiting.shift());
+      void execute(id, job);
     }
   }
 
-  async function execute({ id, handler, params }) {
-    const { signal } = active.get(id);
-    let reply;
+  async function execute(id, { handler, params }) {
+    const controller = new AbortController();
+    active.set(id, controller);
+    let frame;
     try {
-      if (signal.aborted) throw failure("cancelled", "Shared engine request cancelled");
       if (!handler) throw failure("permission", "Shared engine method or tool is not allowed");
-      reply = { id, value: await handler(params, signal) };
+      const value = await handler(params, controller.signal);
+      if (!active.has(id)) return;
+      frame = resultFrame(id, value, maxResultBytes, replies.length > 0);
     } catch (error) {
-      reply = { id, error: encodeError(error) };
+      frame = errorFrame(id, error);
     }
-    if (!active.has(id)) return;
-    active.set(id, null); // Settled: cancellation can no longer affect this handler.
-    if (replies.push(reply) === 1) writeNext();
+    running--;
+    enqueue(frame);
+  }
+
+  function enqueue(frame) {
+    if (!active.has(frame.id)) return;
+    active.set(frame.id, null); // A late cancel must not abort settled work.
+    if (replies.push(frame) === 1) writeNext();
   }
 
   function writeNext() {
-    const { id, error, value } = replies[0];
+    const frame = replies[0];
     const sent = () => {
-      if (!active.delete(id)) return;
+      if (!active.delete(frame.id)) return;
       replies.shift();
-      running--;
       if (replies.length) writeNext();
       else drain();
     };
-    const reject = (error) => send({ hearth: "error", id, error }, close, sent);
-    if (error) return reject(error);
-    const unavailable = () => reject(encodeError(resultUnavailable("could not be serialized")));
-    let frame;
-    try {
-      frame = resultFrame(id, value, maxResultBytes);
-    } catch {
-      return unavailable();
-    }
-    send(frame, unavailable, sent);
+    const unavailable = () => send(
+      errorFrame(frame.id, resultUnavailable("could not be serialized")), close, sent,
+    );
+    send(frame, frame.hearth === "error" ? close : unavailable, sent);
   }
 
   function receive(message) {
     const { hearth, id, name, params } = message ?? {};
     if (!Number.isSafeInteger(id) || id <= 0) return;
     if (hearth === "cancel") {
-      active.get(id)?.abort();
+      // Drop queued arguments now, without needing a free handler slot.
+      // Running handlers must still settle before we report their outcome.
+      if (waiting.delete(id)) {
+        enqueue(errorFrame(id, failure("cancelled", "Shared engine request cancelled")));
+      } else {
+        active.get(id)?.abort();
+      }
       return;
     }
     if (hearth !== "call" && hearth !== "tool") return;
@@ -188,8 +205,8 @@ export function serveEngine(child, engine, {
     // callback fires. Beyond that window, close rather than queue more errors.
     if (active.size >= maxInFlight + (replies.length ? 1 : 0)) return close();
     const handler = (hearth === "call" ? allowed : handlers).get(name);
-    active.set(id, new AbortController());
-    waiting.push({ id, handler: typeof handler === "function" ? handler : undefined, params });
+    active.set(id, null);
+    waiting.set(id, { handler: typeof handler === "function" ? handler : undefined, params });
     drain();
   }
 
@@ -237,11 +254,18 @@ export function connectEngine() {
       const id = nextId++;
       // Cancellation is a request, not a result. Keep the slot and channel
       // ref until the parent settles, including any mutation or tool cleanup.
-      const cancel = () => send({ hearth: "cancel", id });
+      // Serialization can run a getter that aborts synchronously. Don't let
+      // its cancel frame overtake the request or follow a failed send.
+      let sending = true;
+      const cancel = () => {
+        if (!sending && pending.has(id)) send({ hearth: "cancel", id });
+      };
       const unsubscribe = listenForAbort(signal, cancel);
       if (!pending.size) process.channel.ref();
       pending.set(id, { resolve, reject, unsubscribe });
       send({ hearth, id, name, params }, (error) => finish(id, error));
+      sending = false;
+      if (signal?.aborted) cancel();
     });
   }
 
