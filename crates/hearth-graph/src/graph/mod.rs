@@ -345,8 +345,7 @@ impl ModuleGraph {
 
         let analyzed_imports = &analysis.imports[..imports_analyzed];
         let resolutions = resolve_imports(resolvers, &analysis.path, analyzed_imports);
-        let resolver_live =
-            resolver_is_live(analysis.language.as_deref(), analyzed_imports, resolvers);
+        let resolver_live = resolvers.is_live(analysis.language.as_deref(), analyzed_imports);
         let outcome = if existing.is_some() {
             UpsertOutcome::Updated
         } else {
@@ -457,7 +456,7 @@ impl ModuleGraph {
 
         for (slot, path, imports, language) in jobs {
             let resolutions = resolve_imports(resolvers, &path, &imports);
-            let resolver_live = resolver_is_live(language.as_deref(), &imports, resolvers);
+            let resolver_live = resolvers.is_live(language.as_deref(), &imports);
             let old_targets = self.node_targets(slot);
             let baseline_completeness = language
                 .as_deref()
@@ -908,22 +907,6 @@ fn resolve_imports(
             (raw, outcome)
         })
         .collect()
-}
-
-fn resolver_is_live(
-    language: Option<&str>,
-    imports: &[RawImport],
-    resolvers: &ResolverSet,
-) -> bool {
-    match language {
-        Some("rust") => resolvers.rust.is_some(),
-        Some("typescript" | "tsx" | "javascript" | "jsx" | "vue") => resolvers.js.is_some(),
-        Some(_) if !imports.is_empty() => imports.iter().all(|raw| match raw.kind {
-            ImportKind::RustUse | ImportKind::RustMod => resolvers.rust.is_some(),
-            _ => resolvers.js.is_some(),
-        }),
-        Some(_) | None => false,
-    }
 }
 
 fn targets_from_edges(edges: &[ImportEdge]) -> FxHashSet<u32> {

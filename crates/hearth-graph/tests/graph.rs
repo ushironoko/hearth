@@ -81,7 +81,7 @@ impl MockState {
             js: Some(Box::new(MockResolver {
                 state: self.clone(),
             })),
-            rust: None,
+            ..ResolverSet::default()
         }
     }
 
@@ -522,6 +522,7 @@ fn resolver_baseline_controls_zero_import_guarantees() {
         rust: Some(rust_resolver(RustResolveOptions {
             crate_roots: vec![rust_path.into()],
         })),
+        ..ResolverSet::default()
     };
     let mut graph = ModuleGraph::new();
     graph.upsert_file(

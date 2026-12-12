@@ -994,7 +994,7 @@ fn failed_js_resolution_downgrades_graph_deps_guarantee() {
             tsconfig: Some(tsconfig),
             ..JsResolveOptions::default()
         })),
-        rust: None,
+        ..ResolverSet::default()
     };
     let mut graph = ModuleGraph::new();
     let analysis = FileAnalysis {
@@ -1021,7 +1021,7 @@ fn vue_graph_nodes_keep_the_javascript_resolver_live() {
     let expected = fixture.write("src/helper.ts", "export const helper = true;\n");
     let resolvers = ResolverSet {
         js: Some(js_resolver(JsResolveOptions::default())),
-        rust: None,
+        ..ResolverSet::default()
     };
     let mut graph = ModuleGraph::new();
     let analysis = FileAnalysis {

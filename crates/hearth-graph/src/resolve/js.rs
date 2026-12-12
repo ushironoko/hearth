@@ -148,7 +148,7 @@ impl Resolve for JsResolver {
         #[cfg(debug_assertions)]
         let _in_flight = InFlightResolve::enter(&self.in_flight);
 
-        if matches!(import.kind, ImportKind::RustUse | ImportKind::RustMod) {
+        if super::Family::import(import.kind) != super::Family::Js {
             return unresolved(UnresolvedReason::Unsupported, Vec::new(), Vec::new());
         }
 

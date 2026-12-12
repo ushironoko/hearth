@@ -12,7 +12,7 @@ keywords = ["code-intelligence", "tree-sitter", "symbols", "dependency-graph"]
 categories = ["development-tools", "parser-implementations"]
 
 [features]
-default = ["bundled-languages", "fs", "resolve-js", "resolve-rust"]
+default = ["bundled-languages", "fs", "resolve-js", "resolve-rust", "resolve-local"]
 bundled-languages = [
   "dep:tree-sitter-rust",
   "dep:tree-sitter-typescript",
@@ -42,6 +42,7 @@ resolve-js = [
   "dep:json-strip-comments",
 ]
 resolve-rust = []
+resolve-local = []
 
 [dependencies]
 tree-sitter.workspace = true
