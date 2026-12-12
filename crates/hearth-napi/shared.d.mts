@@ -13,6 +13,8 @@ export declare function serveEngine(
   engine: HearthEngine,
   options?: {
     methods?: readonly SharedMethod[];
+    /** Per-response payload limit in bytes, excluding the IPC envelope. Default: 128 MiB. */
+    maxResultBytes?: number;
     tools?: Record<string, (params: unknown, signal: AbortSignal) => Promise<unknown>>;
   },
 ): { close(): void };

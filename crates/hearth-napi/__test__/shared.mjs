@@ -1,7 +1,8 @@
 // Fork this file with addons disabled: the child must not load the engine.
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
-import { once } from "node:events";
+import { EventEmitter, getEventListeners, once } from "node:events";
+import * as events from "node:events";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { run, tempDir, test } from "./harness.mjs";
@@ -48,15 +49,33 @@ const scenarios = {
     await assert.rejects(runTool("inherited", {}), { code: "permission" });
     await assert.rejects(runTool("editTransaction", {}, AbortSignal.abort()), { code: "cancelled" });
     await assert.rejects(runTool("editTransaction", () => {}));
-    await assert.rejects(runTool("badResult", {}));
+    await assert.rejects(runTool("badResult", {}), {
+      code: "resultUnavailable", message: /completed.*before retrying/,
+    });
     await assert.rejects(runTool("badError", {}), /request failed/);
     // Large enough to put backpressure on the IPC channel in both directions.
     const payload = { bytes: Buffer.alloc(512 * 1024, 255), id: 42n };
     assert.deepEqual(await runTool("editTransaction", payload), payload);
   },
 
+  async budget({ runTool }) {
+    const { signal } = new AbortController();
+    for (const name of ["bytes", "structured"]) {
+      await assert.rejects(runTool(name, 65, signal), {
+        code: "resultUnavailable", message: /completed.*byte limit/,
+      });
+      assert.equal(getEventListeners(signal, "abort").length, 0);
+    }
+    assert.deepEqual(await runTool("bytes", 64, signal), Buffer.alloc(64));
+    assert.deepEqual(await runTool("structured", 1, signal), { text: "x" });
+    assert.equal(getEventListeners(signal, "abort").length, 0);
+  },
+
   async cancel({ runTool }) {
     const controller = new AbortController();
+    if (events.addAbortListener) {
+      controller.signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+    }
     let settled = false;
     const cancelled = assert.rejects(runTool("wait", null, controller.signal), {
       code: "cancelled", message: "cleanup complete",
@@ -149,7 +168,8 @@ if (process.argv[2] === "--child") {
   test("separates named tools from safe native methods and never retries", async () => {
     let calls = 0;
     const tools = Object.create({ inherited: async () => true });
-    tools.badResult = async () => () => {};
+    let commits = 0;
+    tools.badResult = async () => { commits++; return () => {}; };
     tools.badError = async () => { throw Object.create(null); };
     tools.editTransaction = async (params, signal) => {
       calls++;
@@ -159,16 +179,63 @@ if (process.argv[2] === "--child") {
     };
     await check("tools", { methods: ["readAsync", "bashAsync", "invalidateRoot", "read"], tools });
     assert.equal(calls, 1);
+    assert.equal(commits, 1);
   });
 
-  test("cancels only the matching request and waits for parent cleanup", async () => {
+  test("bounds raw and structured replies without replaying completed handlers", async () => {
+    let calls = 0;
+    assert.throws(() => serveEngine(null, engine, { maxResultBytes: 0 }), RangeError);
+    await check("budget", { maxResultBytes: 64, tools: {
+      bytes: async (n) => { calls++; return Buffer.alloc(n); },
+      structured: async (n) => { calls++; return { text: "x".repeat(n) }; },
+    } });
+    assert.equal(calls, 4);
+  });
+
+  test("a stalled send holds handler slots and queued cancellations skip execution", async () => {
+    // Control flush callbacks directly: don't depend on a particular OS pipe capacity.
+    const writes = [];
+    const started = [];
+    const peer = Object.assign(new EventEmitter(), {
+      connected: true, channel: {},
+      send(frame, callback) { writes.push({ frame, callback }); return false; },
+      disconnect() { this.connected = false; },
+    });
+    const server = serveEngine(peer, engine, { tools: {
+      read: async (id) => { started.push(id); return Buffer.alloc(1024); },
+    } });
+    for (let id = 1; id <= 12; id++) {
+      peer.emit("message", { hearth: "tool", name: "read", id, params: id });
+    }
+    peer.emit("message", { hearth: "cancel", id: 5 });
+    await Promise.resolve();
+    assert.deepEqual(started, [1, 2, 3, 4]);
+    for (let id = 1; id <= 5; id++) {
+      assert.equal(writes.length, 1);
+      const { frame, callback } = writes.shift();
+      assert.equal(frame.id, id);
+      if (id === 5) assert.equal(frame.error.code, "cancelled");
+      assert.deepEqual(started, [1, 2, 3, 4]);
+      callback(null);
+      await Promise.resolve();
+    }
+    assert.deepEqual(started, [1, 2, 3, 4, 6, 7, 8, 9]);
+    assert.equal(writes.length, 1);
+    server.close();
+    writes.shift().callback(null);
+    assert.equal(writes.length, 0);
+    assert.equal(started.length, 8);
+  });
+
+  test("cancels despite stopped propagation and waits for parent cleanup", async () => {
     let state, release;
     const gate = new Promise((resolve) => { release = resolve; });
     await check("cancel", { tools: {
       async wait(_, signal) {
         state = "running";
-        await once(signal, "abort");
-        state = "cleaning";
+        // The cancel and state query can arrive in the same IPC read, before
+        // the next microtask. Observe the abort synchronously.
+        signal.addEventListener("abort", () => { state = "cleaning"; }, { once: true });
         await gate;
         throw Object.assign(new Error("cleanup complete"), { code: "cancelled" });
       },

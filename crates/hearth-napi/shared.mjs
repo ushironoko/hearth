@@ -1,5 +1,8 @@
 // One dedicated, advanced-serialization Node IPC channel per trusted child.
 // Do not import the addon here: only the parent needs a native engine.
+import * as events from "node:events";
+import { deserialize, serialize } from "node:v8";
+
 const safeMethods = new Set([
   "readAsync", "readBytesAsync", "writeAsync", "editBatchAsync", "grepAsync", "findAsync",
   "graphPrefetchAsync", "graphSymbolsAsync", "graphOutlineAsync", "graphSearchAsync",
@@ -7,6 +10,7 @@ const safeMethods = new Set([
   "graphStatusAsync",
 ]);
 const maxInFlight = 64;
+const maxRunning = 4;
 const channels = new WeakSet();
 
 function failure(code, message) {
@@ -21,13 +25,31 @@ function busy() {
   return failure("busy", "Too many in-flight shared engine requests");
 }
 
+function resultUnavailable(reason) {
+  return failure("resultUnavailable",
+    `Handler completed but its result ${reason}. Check the outcome before retrying.`);
+}
+
+function listenForAbort(signal, cancel) {
+  if (!signal) return;
+  if (events.addAbortListener) {
+    const subscription = events.addAbortListener(signal, cancel);
+    return () => subscription[Symbol.dispose]();
+  }
+  // Node <18.18 and early 20.x lack addAbortListener.
+  signal.addEventListener("abort", cancel, { once: true });
+  return () => signal.removeEventListener("abort", cancel);
+}
+
 // V8's Error serialization drops Hearth's structured properties.
 function encodeError(error) {
   try {
-    const fields = { message: String(error?.message ?? error) };
+    // Bound diagnostics independently of the result payload budget.
+    const fields = { message: String(error?.message ?? error).slice(0, 8192) };
     for (const key of ["name", "code", "path", "editIndex"]) {
       const value = error?.[key];
-      if (typeof value === "string" || typeof value === "number") fields[key] = value;
+      if (typeof value === "string") fields[key] = value.slice(0, 8192);
+      if (typeof value === "number") fields[key] = value;
     }
     return fields;
   } catch {
@@ -57,12 +79,13 @@ function openChannel(peer, receive, cleanup) {
     if (peer.connected) peer.disconnect();
   }
 
-  function send(message, onCloneError = close) {
+  function send(message, onCloneError = close, onSent) {
     if (!peer.connected) return close();
     try {
       // false means backpressure, not failure. Never replay a request.
       peer.send(message, (error) => {
         if (error) close();
+        else onSent?.();
       });
     } catch (error) {
       // A non-cloneable argument/result fails synchronously, before delivery.
@@ -74,23 +97,85 @@ function openChannel(peer, receive, cleanup) {
   return { send, close };
 }
 
-export function serveEngine(child, engine, { methods = [], tools = {} } = {}) {
+// Frame structured results once so the measured bytes are exactly what we
+// send, even with getters. Native byte reads already have a known size.
+function resultFrame(id, value, maxResultBytes) {
+  const encoded = !Buffer.isBuffer(value);
+  const payload = encoded ? serialize(value) : value;
+  if (payload.byteLength > maxResultBytes) {
+    return { hearth: "error", id, error: encodeError(resultUnavailable("exceeded the IPC byte limit")) };
+  }
+  return { hearth: "result", id, value: payload, encoded };
+}
+
+export function serveEngine(child, engine, {
+  methods = [], tools = {}, maxResultBytes = 128 * 1024 * 1024,
+} = {}) {
+  if (!Number.isSafeInteger(maxResultBytes) || maxResultBytes < 1) {
+    throw new RangeError("maxResultBytes must be a positive safe integer");
+  }
   const allowed = new Map();
   for (const method of methods) {
     if (safeMethods.has(method)) allowed.set(method, engine[method].bind(engine));
   }
   const handlers = new Map(Object.entries(tools));
   const active = new Map();
+  const waiting = [];
+  const replies = [];
+  let running = 0;
   const { send, close } = openChannel(child, receive, () => {
-    for (const controller of active.values()) controller.abort();
+    waiting.length = replies.length = 0;
+    for (const controller of active.values()) controller?.abort();
     active.clear();
   });
 
-  function reject(id, error) {
-    send({ hearth: "error", id, error: encodeError(error) });
+  // Hold a slot through the send callback, not just handler completion. One
+  // write at a time even when send() returns true; a slow reader stops new
+  // handlers without retrying a frame that Node has already accepted.
+  function drain() {
+    while (!replies.length && running < maxRunning && waiting.length) {
+      running++;
+      void execute(waiting.shift());
+    }
   }
 
-  async function receive(message) {
+  async function execute({ id, handler, params }) {
+    const { signal } = active.get(id);
+    let reply;
+    try {
+      if (signal.aborted) throw failure("cancelled", "Shared engine request cancelled");
+      if (!handler) throw failure("permission", "Shared engine method or tool is not allowed");
+      reply = { id, value: await handler(params, signal) };
+    } catch (error) {
+      reply = { id, error: encodeError(error) };
+    }
+    if (!active.has(id)) return;
+    active.set(id, null); // Settled: cancellation can no longer affect this handler.
+    if (replies.push(reply) === 1) writeNext();
+  }
+
+  function writeNext() {
+    const { id, error, value } = replies[0];
+    const sent = () => {
+      if (!active.delete(id)) return;
+      replies.shift();
+      running--;
+      if (replies.length) writeNext();
+      else drain();
+    };
+    const reject = (error) => send({ hearth: "error", id, error }, close, sent);
+    if (error) return reject(error);
+    const unavailable = () => reject(encodeError(resultUnavailable("could not be serialized")));
+    let frame;
+    try {
+      frame = resultFrame(id, value, maxResultBytes);
+    } catch {
+      return unavailable();
+    }
+    send(frame, unavailable, sent);
+  }
+
+  function receive(message) {
     const { hearth, id, name, params } = message ?? {};
     if (!Number.isSafeInteger(id) || id <= 0) return;
     if (hearth === "cancel") {
@@ -99,22 +184,13 @@ export function serveEngine(child, engine, { methods = [], tools = {} } = {}) {
     }
     if (hearth !== "call" && hearth !== "tool") return;
     if (active.has(id)) return;
+    // The client can consume the one frame in transit just before its send
+    // callback fires. Beyond that window, close rather than queue more errors.
+    if (active.size >= maxInFlight + (replies.length ? 1 : 0)) return close();
     const handler = (hearth === "call" ? allowed : handlers).get(name);
-    if (typeof handler !== "function") {
-      return reject(id, failure("permission", "Shared engine method or tool is not allowed"));
-    }
-    if (active.size >= maxInFlight) return reject(id, busy());
-
-    const controller = new AbortController();
-    active.set(id, controller);
-    try {
-      const value = await handler(params, controller.signal);
-      if (active.has(id)) send({ hearth: "result", id, value }, (error) => reject(id, error));
-    } catch (error) {
-      if (active.has(id)) reject(id, error);
-    } finally {
-      active.delete(id);
-    }
+    active.set(id, new AbortController());
+    waiting.push({ id, handler: typeof handler === "function" ? handler : undefined, params });
+    drain();
   }
 
   return { close };
@@ -132,7 +208,7 @@ export function connectEngine() {
     const request = pending.get(id);
     if (!request) return;
     pending.delete(id);
-    request.signal?.removeEventListener("abort", request.cancel);
+    request.unsubscribe?.();
     if (!pending.size) process.channel?.unref();
     if (error) request.reject(error);
     else request.resolve(value);
@@ -141,7 +217,15 @@ export function connectEngine() {
   function receive(message) {
     const { hearth, id, value, error } = message ?? {};
     if (!pending.has(id)) return;
-    if (hearth === "result") finish(id, null, value);
+    if (hearth === "result") {
+      let result;
+      try {
+        result = message.encoded ? deserialize(value) : value;
+      } catch {
+        return finish(id, resultUnavailable("could not be decoded"));
+      }
+      finish(id, null, result);
+    }
     if (hearth === "error" && error) finish(id, Object.assign(new Error(error.message), error));
   }
 
@@ -154,9 +238,9 @@ export function connectEngine() {
       // Cancellation is a request, not a result. Keep the slot and channel
       // ref until the parent settles, including any mutation or tool cleanup.
       const cancel = () => send({ hearth: "cancel", id });
-      signal?.addEventListener("abort", cancel, { once: true });
+      const unsubscribe = listenForAbort(signal, cancel);
       if (!pending.size) process.channel.ref();
-      pending.set(id, { resolve, reject, signal, cancel });
+      pending.set(id, { resolve, reject, unsubscribe });
       send({ hearth, id, name, params }, (error) => finish(id, error));
     });
   }
