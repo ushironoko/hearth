@@ -27,6 +27,8 @@
   "files": [
     "index.js",
     "index.d.ts",
+    "shared.mjs",
+    "shared.d.mts",
     "hearth.*.node",
     "README.md"
   ],
@@ -51,7 +53,7 @@
     "build:debug": "napi build --platform --esm",
     "artifacts": "napi artifacts",
     "create-npm-dirs": "napi create-npm-dirs",
-    "test": "node __test__/contract.mjs",
+    "test": "node __test__/contract.mjs && node __test__/shared.mjs",
     "test:bun": "bun __test__/contract.mjs",
     "test:pi": "node __test__/pi-compat.mjs",
     "smoke": "node smoke.mjs",

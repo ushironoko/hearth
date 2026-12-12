@@ -144,7 +144,10 @@ type EvictionCandidate = (PathBuf, Arc<FileEntry>, u64);
 /// A cache of file contents keyed by absolute path, validated by `(mtime, size)`.
 pub struct FileCache {
     map: DashMap<PathBuf, Arc<FileEntry>>,
-    loads: SingleFlight<PathBuf, Result<Arc<FileEntry>, ToolError>>,
+    loads: SingleFlight<(PathBuf, u64), Result<Arc<FileEntry>, ToolError>>,
+    /// A cold reader can still hold the old inode across a rename. Never let
+    /// later readers join that flight or let it overwrite a committed entry.
+    generation: AtomicU64,
     /// Serializes every map mutation with accounting and hard-cap enforcement.
     ///
     /// Invariant whenever this mutex is unlocked: `state.total_bytes` equals the
@@ -180,6 +183,7 @@ impl FileCache {
         Self {
             map: DashMap::new(),
             loads: SingleFlight::new(),
+            generation: AtomicU64::new(0),
             state: Mutex::new(CacheState::default()),
             max_bytes,
             max_entries,
@@ -209,9 +213,17 @@ impl FileCache {
     /// Insert, replace, account, and synchronously restore both hard caps as one
     /// serialized cache mutation. The returned object is usable regardless of
     /// whether it is retained.
-    fn insert_accounted(&self, key: PathBuf, entry: Arc<FileEntry>) {
-        self.touch(&entry);
+    fn insert_accounted(&self, key: PathBuf, entry: Arc<FileEntry>, load_generation: Option<u64>) {
         let mut state = self.state.lock();
+        if let Some(generation) = load_generation {
+            if self.generation.load(Ordering::Acquire) != generation {
+                return;
+            }
+        } else {
+            // put_written also fences loads started after alias invalidation.
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        self.touch(&entry);
 
         let Some(new_bytes) = entry.accounted_bytes else {
             self.remove_key_locked(&mut state, &key);
@@ -338,6 +350,7 @@ impl FileCache {
             self.touch(entry.value());
             return Ok(Some((Arc::clone(entry.value()), true)));
         }
+        let generation = self.generation.load(Ordering::Acquire);
         let mut options = std::fs::OpenOptions::new();
         options
             .read(true)
@@ -373,7 +386,7 @@ impl FileCache {
         crate::profiler::count("cache.file.miss", 1);
         self.misses.fetch_add(1, Ordering::Relaxed);
         let key = path.to_path_buf();
-        let loaded = self.loads.run(key.clone(), || {
+        let loaded = self.loads.run((key.clone(), generation), || {
             let max_read = max_bytes.saturating_add(1);
             let mut bytes = Vec::with_capacity(usize::try_from(size.min(max_bytes)).unwrap_or(0));
             file.by_ref()
@@ -398,7 +411,7 @@ impl FileCache {
             Ok(entry)
         });
         let entry = loaded?;
-        self.insert_accounted(key, Arc::clone(&entry));
+        self.insert_accounted(key, Arc::clone(&entry), Some(generation));
         Ok(Some((entry, false)))
     }
 
@@ -406,7 +419,7 @@ impl FileCache {
     /// from disk. Called by `write`/`edit` right after they persist bytes.
     pub fn put_written(&self, path: &Path, bytes: Arc<[u8]>, size: u64, mtime_ns: i128) {
         let entry = Arc::new(FileEntry::new(path.to_path_buf(), bytes, size, mtime_ns));
-        self.insert_accounted(path.to_path_buf(), entry);
+        self.insert_accounted(path.to_path_buf(), entry, None);
     }
 
     /// Accounted bytes held across all entries.
@@ -545,6 +558,7 @@ impl FileCache {
     pub fn invalidate_aliases(&self, path: &Path) -> usize {
         let identity = mutation_key(path);
         let mut state = self.state.lock();
+        self.generation.fetch_add(1, Ordering::AcqRel);
         let victims: Vec<PathBuf> = self
             .map
             .iter()
@@ -568,6 +582,7 @@ impl FileCache {
     pub fn invalidate_prefix(&self, root: &Path) -> usize {
         let identity = mutation_key(root);
         let mut state = self.state.lock();
+        self.generation.fetch_add(1, Ordering::AcqRel);
         let victims: Vec<PathBuf> = self
             .map
             .iter()
@@ -588,6 +603,7 @@ impl FileCache {
     /// Drop everything. Returns the number of entries removed.
     pub fn clear(&self) -> usize {
         let mut state = self.state.lock();
+        self.generation.fetch_add(1, Ordering::AcqRel);
         let n = self.map.len();
         self.map.clear();
         state.total_bytes = 0;
@@ -616,6 +632,32 @@ fn map_io(e: std::io::Error, path: &Path) -> ToolError {
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    #[test]
+    fn old_flight_cannot_repopulate_after_invalidation_or_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared");
+        let cache = FileCache::new();
+        std::fs::write(&path, b"old").unwrap();
+        let old = cache.get(&path).unwrap().0;
+        // Model a suspended reader returning from SingleFlight just after a
+        // mutation, including invalidation when nothing is resident yet.
+        let check = |invalidate: &dyn Fn() -> usize| {
+            let generation = cache.generation.load(Ordering::Acquire);
+            invalidate();
+            cache.insert_accounted(path.clone(), old.clone(), Some(generation));
+            assert!(cache.is_empty());
+        };
+        check(&|| cache.clear());
+        check(&|| cache.invalidate_aliases(&path));
+        check(&|| cache.invalidate_prefix(dir.path()));
+        let generation = cache.generation.load(Ordering::Acquire);
+        cache.put_written(&path, Arc::from(&b"new"[..]), 3, 0);
+        cache.insert_accounted(path.clone(), old, Some(generation));
+        let (entry, hit) = cache.get_trusting(&path, true).unwrap();
+        assert!(hit);
+        assert_eq!(entry.bytes(), b"new");
+    }
 
     fn write_file(dir: &Path, name: &str, size: usize) -> PathBuf {
         let p = dir.join(name);

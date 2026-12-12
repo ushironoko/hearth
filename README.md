@@ -130,9 +130,13 @@ Where it doesn't:
    crates:  hearth-proto → hearth-core → hearth-tools → { hearth-daemon, hearth-cli, hearth-napi }
 ```
 
-`Engine` is a cheap `Arc`-clone handle. The daemon, CLI, and napi addon each
-construct exactly one and hold it for their whole lifetime; tools borrow it per
-call.
+`Engine` is a cheap `Arc`-clone handle. Its caches and mutation locks belong to
+that engine, not to the machine. Independent `HearthEngine` instances do not
+coordinate edits. Trusted Node child processes can [share a parent's engine over
+IPC](crates/hearth-napi/README.md#sharing-a-parent-engine-with-node-children)
+without starting a daemon. Delegate an entire `editBatchAsync` or adapter edit
+transaction, not separate reads and writes. Independent CLI clients can instead
+connect to the same `hearthd`.
 
 ### The mechanisms that make it fast
 

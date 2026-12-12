@@ -51,6 +51,93 @@ const result = await engine.bashStream(
 );
 ```
 
+## Sharing a parent engine with Node children
+
+`@hearthdev/napi/shared.mjs` is a pure ESM helper for **trusted, same-user
+Node.js 18+ processes only**. It does not load the native addon. Use one
+`serveEngine` per child and one `connectEngine` in that child. Dedicate the
+`child_process` IPC channel to this pair; `serialization: "advanced"` is
+required to preserve `Buffer` values. Standard input and output remain free.
+
+```js
+// parent.mjs
+import { fork } from "node:child_process";
+import { HearthEngine } from "@hearthdev/napi";
+import { serveEngine } from "@hearthdev/napi/shared.mjs";
+
+const engine = new HearthEngine({ cwd: process.cwd() });
+const child = fork(new URL("./child.mjs", import.meta.url), [], {
+  stdio: ["inherit", "inherit", "inherit", "ipc"],
+  serialization: "advanced",
+});
+const server = serveEngine(child, engine, {
+  methods: ["readAsync", "readBytesAsync", "graphSymbolsAsync"],
+  tools: {
+    async projectRoot() { return process.cwd(); },
+  },
+});
+```
+
+```js
+// child.mjs — no native engine here
+import { connectEngine } from "@hearthdev/napi/shared.mjs";
+
+const client = connectEngine();
+try {
+  const root = await client.runTool("projectRoot", {});
+  const file = await client.call("readAsync", { path: "src/main.rs" });
+  console.log(root, file.cacheHit);
+} finally {
+  client.close();
+}
+```
+
+Nothing is exposed by default. `call(method, params, signal?)` can only use
+explicitly selected `readAsync`, `readBytesAsync`, `writeAsync`,
+`editBatchAsync`, `grepAsync`, `findAsync` and native `graph*Async` methods.
+Bash, synchronous and management methods are never exposed, even if listed.
+Paths use the parent engine's working directory. This is **not a sandbox**:
+the method list does not confine file access to a project.
+
+`runTool(name, params, signal?)` uses a separate table of explicitly registered
+parent handlers `(params, signal) => Promise<unknown>`. An adapter can keep a
+whole edit transaction in one handler or signal a gate around child-local Bash
+without exposing an engine shell. Handlers own validation, cancellation and
+cleanup. Use IPC-serializable inputs and results. Rejections preserve `name`,
+`message`, `code`, `path` and `editIndex` when present (strings truncated to
+8,192 UTF-16 code units per field).
+
+Each connection allows 64 outstanding requests across both APIs (`busy` on
+client overflow, `permission` for unavailable operations). The parent runs up
+to four handlers per connection and sends one reply at a time. New handlers
+wait while replies drain. Do not make handlers depend on later requests on
+the same channel. `serveEngine`'s `maxResultBytes` option defaults to 128 MiB
+per success payload (raw `Buffer` bytes or V8-serialized value, excluding the
+IPC envelope). Results are size-checked when the handler finishes. Structured
+values are serialized then, and raw buffers waiting behind another reply are
+copied so later mutations cannot change the response. This bounds writes, not
+the memory a handler or serializer can allocate. Limit inputs and outputs in
+custom handlers as well.
+
+`resultUnavailable` means the handler **completed** but its result exceeded
+the limit or could not be serialized or decoded. A mutation may already have
+committed: check the outcome before retrying.
+
+Pre-aborted calls reject with `cancelled` without sending. An abort during
+argument serialization follows the request only if sending it succeeded.
+Cancelling queued work drops its arguments and queues a `cancelled` reply
+without waiting for a handler slot. Running handlers are signalled and the
+client waits for their actual outcome; cancellation cannot undo a commit.
+On Node versions with `events.addAbortListener`, other listeners cannot
+suppress the notification. Older Node versions use a regular abort listener.
+The child's channel keeps Node alive only while requests are pending.
+
+`server.close()` or `client.close()` disconnects the dedicated channel without
+killing the child or disposing the engine. Disconnect aborts outstanding parent
+work and rejects pending client calls with `disconnected`. In this case the
+outcome of a mutation is unknown: check before repeating it. The helper never
+retries or falls back to a local engine.
+
 ## Cancellation
 
 Every async method takes an optional `AbortSignal`:
