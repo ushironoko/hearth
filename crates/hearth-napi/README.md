@@ -51,6 +51,73 @@ const result = await engine.bashStream(
 );
 ```
 
+## Sharing a parent engine with Node children
+
+`@hearthdev/napi/shared.mjs` is a pure ESM helper for **trusted, same-user
+Node.js 18+ processes only**. It does not load the native addon. Use one
+`serveEngine` per child and one `connectEngine` in that child. Dedicate the
+`child_process` IPC channel to this pair; `serialization: "advanced"` is
+required to preserve `Buffer` values. Standard input and output remain free.
+
+```js
+// parent.mjs
+import { fork } from "node:child_process";
+import { HearthEngine } from "@hearthdev/napi";
+import { serveEngine } from "@hearthdev/napi/shared.mjs";
+
+const engine = new HearthEngine({ cwd: process.cwd() });
+const child = fork(new URL("./child.mjs", import.meta.url), [], {
+  stdio: ["inherit", "inherit", "inherit", "ipc"],
+  serialization: "advanced",
+});
+const server = serveEngine(child, engine, {
+  methods: ["readAsync", "readBytesAsync", "graphSymbolsAsync"],
+  tools: {
+    async projectRoot() { return process.cwd(); },
+  },
+});
+```
+
+```js
+// child.mjs — no native engine here
+import { connectEngine } from "@hearthdev/napi/shared.mjs";
+
+const client = connectEngine();
+try {
+  const root = await client.runTool("projectRoot", {});
+  const file = await client.call("readAsync", { path: "src/main.rs" });
+  console.log(root, file.cacheHit);
+} finally {
+  client.close();
+}
+```
+
+Nothing is exposed by default. `call(method, params, signal?)` can only use
+explicitly selected `readAsync`, `readBytesAsync`, `writeAsync`,
+`editBatchAsync`, `grepAsync`, `findAsync` and native `graph*Async` methods.
+Bash, synchronous and management methods are never exposed, even if listed.
+Paths use the parent engine's working directory. This is **not a sandbox**:
+the method list does not confine file access to a project.
+
+`runTool(name, params, signal?)` uses a separate table of explicitly registered
+parent handlers `(params, signal) => Promise<unknown>`. An adapter can keep a
+whole edit transaction in one handler or signal a gate around child-local Bash
+without exposing an engine shell. Handlers own validation, cancellation and
+cleanup. Use IPC-serializable inputs and results. Rejections preserve `name`,
+`message`, `code`, `path` and `editIndex` when present.
+
+Each connection allows 64 outstanding requests across both APIs (`busy` on
+overflow, `permission` for unavailable operations). Pre-aborted calls reject
+with `cancelled` without sending. Later aborts signal only that request and
+wait for its actual result or error: cancellation cannot undo a commit. The
+child's channel keeps Node alive only while requests are pending.
+
+`server.close()` or `client.close()` disconnects the dedicated channel without
+killing the child or disposing the engine. Disconnect aborts outstanding parent
+work and rejects pending client calls with `disconnected`. In this case the
+outcome of a mutation is unknown: check before repeating it. The helper never
+retries or falls back to a local engine.
+
 ## Cancellation
 
 Every async method takes an optional `AbortSignal`:

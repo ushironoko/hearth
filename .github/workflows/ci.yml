@@ -172,6 +172,7 @@ jobs:
       - name: Contract suite and smoke (node)
         run: |
           node crates/hearth-napi/__test__/contract.mjs
+          node crates/hearth-napi/__test__/shared.mjs
           node crates/hearth-napi/smoke.mjs
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -226,5 +227,6 @@ jobs:
         run: |
           node crates/hearth-napi/smoke.mjs
           node crates/hearth-napi/__test__/contract.mjs
+          node crates/hearth-napi/__test__/shared.mjs
           bun crates/hearth-napi/smoke.mjs
           bun crates/hearth-napi/__test__/contract.mjs

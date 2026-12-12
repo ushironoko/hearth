@@ -261,6 +261,7 @@ jobs:
         run: |
           node crates/hearth-napi/smoke.mjs
           node crates/hearth-napi/__test__/contract.mjs
+          node crates/hearth-napi/__test__/shared.mjs
           bun crates/hearth-napi/smoke.mjs
           bun crates/hearth-napi/__test__/contract.mjs
 
@@ -273,6 +274,8 @@ jobs:
             crates/hearth-napi/package.json
             crates/hearth-napi/index.js
             crates/hearth-napi/index.d.ts
+            crates/hearth-napi/shared.mjs
+            crates/hearth-napi/shared.d.mts
             crates/hearth-napi/README.md
             crates/hearth-napi/npm/
           if-no-files-found: error
