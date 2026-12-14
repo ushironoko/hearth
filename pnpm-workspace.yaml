@@ -10,5 +10,5 @@ allowBuilds:
   protobufjs: false
 
 overrides:
-  "@earendil-works/pi-coding-agent@1.10.0>minimatch": "11.0.10"
+  "@earendil-works/pi-coding-agent@1.10.0>minimatch": "11.0.13"
   "@napi-rs/cli@3.7.4>js-yaml": "4.3.2"
