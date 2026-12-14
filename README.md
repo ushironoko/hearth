@@ -1,4 +1,8 @@
-# Hearth 🔥
+<p align="center">
+  <img src="docs/hearth.svg" width="200" height="200" alt="">
+</p>
+
+<h1 align="center">Hearth</h1>
 
 **A resident, all-in-one agent-tool orchestrator.** `read`, `write`, `edit`,
 `bash`, `grep`, `find`, and `graph` are served by one warm, long-lived engine that bundles a file
