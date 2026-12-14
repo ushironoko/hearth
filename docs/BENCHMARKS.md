@@ -22,6 +22,12 @@ Hardware: Apple Silicon, 10 cores, 32 GB, macOS 25.3, Rust 1.95, `--release`
 `target/`/`node_modules/`/`dist/`, 200 ignored `*.log`, a hidden file, a binary
 file, a >4 MiB file, and a heavy-tailed size distribution.
 
+For a separate real-repository case study, see
+[code investigation on mizchi/idealis](../bench/harness/results/idealis/README.md).
+It compares Pi + Hearth with Codex CLI on six questions and separately times
+Hearth and stock Pi tool calls. The report includes the prompts, scoring rules
+and per-trial measurements.
+
 ## CLI level — end-to-end vs the real tools
 
 | command | hearth-warm vs tool | verdict |
