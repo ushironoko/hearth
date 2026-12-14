@@ -1,0 +1,37 @@
+{
+  "name": "@hearthdev/pi",
+  "version": "0.1.0",
+  "description": "Resident Hearth file, shell and project graph tools for Pi",
+  "license": "MIT",
+  "type": "module",
+  "keywords": ["pi-package", "hearth", "agent-tools"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ushironoko/hearth.git",
+    "directory": "packages/pi"
+  },
+  "engines": { "node": ">=22.19.0" },
+  "files": ["src", "README.md"],
+  "pi": { "extensions": ["./src/index.ts"] },
+  "publishConfig": { "access": "public" },
+  "dependencies": {
+    "@hearthdev/napi": "0.3.4"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
+    "@types/bun": "1.4.5",
+    "jiti": "2.7.0",
+    "typebox": "1.4.9",
+    "typescript": "7.1.1-rc"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test ./tests"
+  }
+}

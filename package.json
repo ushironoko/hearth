@@ -13,6 +13,7 @@
     "test:napi": "pnpm --filter @hearthdev/napi test",
     "test:napi:bun": "pnpm --filter @hearthdev/napi run test:bun",
     "test:pi": "pnpm --filter @hearthdev/napi run test:pi",
+    "test:pi-extension": "pnpm --filter @hearthdev/pi run typecheck && pnpm --filter @hearthdev/pi test",
     "test:tarball": "bash scripts/verify-tarball.sh",
     "bench": "cargo bench -p hearth-bench",
     "bench:pi-find": "bash bench/harness/pi-find.sh"

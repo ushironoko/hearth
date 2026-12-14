@@ -1,8 +1,14 @@
 packages:
   - "crates/hearth-napi"
+  - "packages/pi"
 
 # Project-owned dependency declarations must remain reproducible and reviewable.
 saveExact: true
 
+# protobufjs only warns about version ranges; no build artifacts are needed.
+allowBuilds:
+  protobufjs: false
+
 overrides:
+  "@earendil-works/pi-coding-agent@1.10.0>minimatch": "11.0.13"
   "@napi-rs/cli@3.7.4>js-yaml": "4.3.2"
