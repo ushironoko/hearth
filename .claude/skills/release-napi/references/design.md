@@ -205,9 +205,11 @@ is a missing addon at `require()` time, for whichever users happened to resolve
 against a replica that had not caught up.
 
 `scripts/await-npm-availability.sh` closes that window: after publishing the
-platform packages it polls `npm view <pkg>@<version>` until each one answers,
-and only then is the root package published. It gives up after five minutes per
-package rather than hanging a release forever.
+platform packages it checks each pending `npm view <pkg>@<version>` with cache
+revalidation and bounded fetches. All platforms share a 15-minute deadline
+within the 20-minute publish job. Only exact version matches unblock the root
+publish. On timeout, the logs identify the unresolved packages and npm error
+codes. This is a partial publish: use a new patch version, not a rerun.
 
 `scripts/verify-release-artifacts.sh` guards the related failure one step
 earlier. It is not enough for the addon to be on disk in `npm/<platform>/`: a
