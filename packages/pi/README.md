@@ -6,6 +6,15 @@ published `@hearthdev/napi` 0.3.4 addon rather than a local build of the Rust
 workspace. Tested with Pi 1.10.0 on Node.js 22.19+; the addon supports macOS
 and glibc Linux on x64 and arm64.
 
+## Install
+
+```sh
+pi install npm:@hearthdev/pi
+```
+
+To try it once instead, use `pi -e npm:@hearthdev/pi`. Disable other overrides
+for the same tools first.
+
 ## Use from a checkout
 
 From the Hearth repository root:
@@ -78,3 +87,24 @@ Run `pnpm run test:pi-extension` from the repository root with Node, Bun and
 pnpm installed. This type-checks the package, tests native tool and IPC
 behavior, then verifies that a clean offline Pi session can load the packed
 archive without workspace development dependencies or provider credentials.
+
+## Releasing
+
+Pi releases are independent of NAPI releases. The `Release @hearthdev/pi`
+workflow (`release-pi.yml`) accepts stable `pi-vMAJOR.MINOR.PATCH` tags.
+A manual dispatch only packs and tests the extension; it cannot publish.
+
+1. Confirm CI passed on the intended `main` commit and the version is unused.
+   Push a new `pi-v…` tag on that commit. The workflow sets the package version
+   from the tag in the runner, not in git.
+2. Review the `pi-package` artifact and approve the `npm-publish-pi` deployment.
+   Only this job can request an OIDC token. It checks the digest and publishes
+   the tested tarball without checking out or building code. A separate job
+   creates the GitHub release. Never reuse a published version.
+3. Check `npm view @hearthdev/pi dist-tags` and test the versioned install in a
+   clean agent directory. If only GitHub release creation failed, rerun just
+   the failed job, not the publication.
+
+The npm trusted publisher must match `ushironoko/hearth`, workflow filename
+`release-pi.yml`, environment `npm-publish-pi`, with only `npm publish` allowed.
+Keep that environment restricted to `pi-v*` tags with a required reviewer.
