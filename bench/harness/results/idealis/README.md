@@ -6,8 +6,6 @@ separate test without a model, **warm grep was 24.8× as fast as Pi's default
 grep**. The second number is not a speedup over Codex or a measure of time to
 answer.
 
-![Input tokens vs Codex CLI and median warm grep latency vs stock Pi](benchmark.svg)
-
 - Source: [mizchi/idealis at 630f6a6](https://github.com/mizchi/idealis/tree/630f6a6796393e8cd68578e0cfe440cab5d2acee/packages/idealis/src), unchanged throughout the run.
 - Host: Apple M5 Pro, macOS 27.2.1, 2026-12-14 (JST).
 - Pi 1.10.0, `@hearthdev/pi` 0.1.1, `@hearthdev/napi` 0.3.4.
