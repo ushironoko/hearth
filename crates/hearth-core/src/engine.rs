@@ -53,7 +53,7 @@ pub struct EngineConfig {
     /// cap is reached, new roots remain correct via stat validation but are not
     /// proactively watched.
     pub max_watch_roots: usize,
-    /// Skip the per-hit freshness `stat` on warm reads/greps. This is a
+    /// Skip freshness `stat` calls on warm file and directory-walk hits. This is a
     /// single-writer / bounded-staleness fast path: it assumes files are only
     /// modified *through* Hearth (whose `write`/`edit` refresh the cache) — an
     /// external edit would be served stale until evicted. No fs-watcher is used
@@ -168,12 +168,15 @@ impl Engine {
             config.max_cache_bytes,
             config.max_cached_files,
         ));
-        let walks = Arc::new(WalkCache::with_limits(
-            config.walk_threads,
-            config.max_cached_walks,
-            config.max_walk_files,
-            config.max_walk_path_bytes,
-        ));
+        let walks = Arc::new(
+            WalkCache::with_limits(
+                config.walk_threads,
+                config.max_cached_walks,
+                config.max_walk_files,
+                config.max_walk_path_bytes,
+            )
+            .with_trust_cache(config.trust_cache),
+        );
         let invalidations = Arc::new(InvalidationLog::new());
         let tuning = Arc::new(Tuning::default());
         // The configured maximum is a safety ceiling, never raised to satisfy a

@@ -32,8 +32,9 @@ pub struct FileEntry {
     data: Arc<[u8]>,
     pub size: u64,
     pub mtime_ns: i128,
-    /// Source bytes plus the full reserved upper bound for the lazy line index.
-    /// `None` means the bound overflowed `u64`, so this entry is never retained.
+    newline_count: usize,
+    /// Source bytes plus the exact reservation for the lazy line index.
+    /// `None` means the sum overflowed `u64`, so this entry is never retained.
     accounted_bytes: Option<u64>,
     hash: OnceLock<u64>,
     line_index: OnceLock<LineIndex>,
@@ -44,9 +45,10 @@ pub struct FileEntry {
 
 impl FileEntry {
     fn new(path: PathBuf, data: Arc<[u8]>, size: u64, mtime_ns: i128) -> Self {
+        let newline_count = LineIndex::newline_count(&data);
         let source_bytes = u64::try_from(data.len()).ok();
         let accounted_bytes = source_bytes.and_then(|source_bytes| {
-            source_bytes.checked_add(LineIndex::max_heap_bytes(data.len())?)
+            source_bytes.checked_add(LineIndex::reserved_bytes(newline_count)?)
         });
         let identity = mutation_key(&path);
         Self {
@@ -55,6 +57,7 @@ impl FileEntry {
             data,
             size,
             mtime_ns,
+            newline_count,
             accounted_bytes,
             hash: OnceLock::new(),
             line_index: OnceLock::new(),
@@ -81,7 +84,8 @@ impl FileEntry {
 
     /// The line index, built once and cached.
     pub fn line_index(&self) -> &LineIndex {
-        self.line_index.get_or_init(|| LineIndex::new(&self.data))
+        self.line_index
+            .get_or_init(|| LineIndex::with_newline_count(&self.data, self.newline_count))
     }
 
     /// xxh3 content fingerprint, computed once.
@@ -424,7 +428,7 @@ impl FileCache {
 
     /// Accounted bytes held across all entries.
     ///
-    /// This includes source bytes plus each entry's full possible line-index
+    /// This includes source bytes plus each entry's exact line-index
     /// allocation, whether or not that lazy index has been built yet.
     pub fn total_bytes(&self) -> u64 {
         let state = self.state.lock();
@@ -666,7 +670,8 @@ mod tests {
     }
 
     fn accounted(size: usize) -> u64 {
-        size as u64 + LineIndex::max_heap_bytes(size).unwrap()
+        // Single-line fixtures have only the initial offset.
+        size as u64 + 4
     }
 
     fn bytes(size: usize, value: u8) -> Arc<[u8]> {
@@ -834,23 +839,26 @@ mod tests {
     }
 
     #[test]
-    fn line_index_worst_case_is_reserved_before_lazy_construction() {
+    fn exact_line_index_is_reserved_before_lazy_construction() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lines");
-        let source = vec![b'\n'; 128];
-        std::fs::write(&path, &source).unwrap();
-        let reserved = accounted(source.len());
-        let cache = FileCache::with_limits(reserved, 1);
-
-        let (entry, _) = cache.get(&path).unwrap();
-        assert_eq!(cache.total_bytes(), reserved);
-        let index = entry.line_index();
-        assert_eq!(
-            index.heap_bytes(),
-            LineIndex::max_heap_bytes(source.len()).unwrap()
-        );
-        assert_eq!(cache.total_bytes(), reserved);
-        assert_settled(&cache);
+        for (source, offsets) in [
+            (b"".as_slice(), 1),
+            (b"one long line", 1),
+            (b"a\r\nb\nc", 3),
+            (b"a\nb\n", 3),
+            (&[b'\n'; 128], 129),
+        ] {
+            std::fs::write(&path, source).unwrap();
+            let reserved = source.len() as u64 + 4 * offsets;
+            let cache = FileCache::with_limits(reserved, 1);
+            let (entry, _) = cache.get(&path).unwrap();
+            assert!(entry.line_index.get().is_none());
+            assert_eq!(cache.total_bytes(), reserved);
+            assert_eq!(entry.line_index().heap_bytes(), 4 * offsets);
+            assert_eq!(cache.total_bytes(), reserved);
+            assert_settled(&cache);
+        }
     }
 
     #[test]

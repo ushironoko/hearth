@@ -28,7 +28,10 @@ transport-agnostic **core + tools** from the three **surfaces** that expose them
   critically for read speed — its **UTF-8 validity**, so warm reads skip
   re-validation. Content is stored as owned `Arc<[u8]>` (never a held `mmap`, so
   an external truncation cannot `SIGBUS`). Concurrent identical loads collapse
-  through a `SingleFlight`. `get_bounded` refuses to cache oversize files so one
+  through a `SingleFlight`. A load counts newlines once and reserves the exact
+  lazy index size (`4 × (newlines + 1)` bytes) alongside the source. Building
+  the index reuses that count without changing the cache charge.
+  `get_bounded` refuses to cache oversize files so one
   grep over a huge tree can't flood memory.
 * **`WalkCache`** (`cache/walk.rs`) — a parallel `ignore`-walk (ripgrep's
   walker) cached per `(root, ignore-config)`. Files, directories, and unresolved/
@@ -272,12 +275,19 @@ snapshot and therefore do not reduce cold-walk work or its safety budget.
 
 Ignore behavior is intentionally narrower than `fd`: Hearth discovers only
 bounded root-local `.ignore`/`.rgignore`, not ancestor/global Git configuration.
-A warm walk is a structural snapshot. After a mutation performed outside Hearth,
-an adapter must use fs-watch or call `invalidateRoot`; otherwise newly created,
-removed, or renamed entries (including empty directories) remain stale.
+By default a warm walk checks the root and every enumerated directory before
+reuse. A change in identity, size, mtime or ctime, or a failed `stat`, forces a
+rebuild. This detects ordinary external creates, deletes and renames without a
+watcher, including changes inside empty directories. `trustCache` skips these
+checks. Use `invalidateRoot` for external mutations in trusted mode or when
+directory metadata may not reflect a change (e.g. an in-place ignore-file edit).
 Non-UTF-8 Unix names use lossy stdout-compatible rendering.
 
 ## Grep
+
+Binary files (a NUL in the first 8 KiB) count as attempted files but are
+skipped without setting `incomplete`. Unreadable and oversized files still set
+`incomplete`, which makes the human-readable CLI exit with status 2.
 
 **Global limiting.** `maxTotalCount` caps matches across the whole search,
 distinct from the per-file `maxCount`. The kept matches are the first N *in path
@@ -483,8 +493,8 @@ sound because a command can leave cwd, use absolute paths, and follow symlinks.
 Cost is proportional to the number of *cached* entries, not to the size of the
 tree on disk, so it stays bounded by the cache's own entry cap.
 
-With `trustCache` off (the default), every warm hit still stats, and none of this
-is needed for correctness — only for latency.
+With `trustCache` off (the default), warm hits validate file and directory
+metadata. Explicit invalidation still covers changes invisible to those checks.
 
 `InvalidationLog` is the bounded, revisioned journal for derived graph state.
 Watcher events, `invalidatePath`, non-recursive `invalidate`, and Hearth

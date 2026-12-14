@@ -15,13 +15,13 @@ pub struct LineIndex {
 }
 
 impl LineIndex {
-    /// Hard upper bound for the heap allocation made by [`LineIndex::new`].
-    ///
-    /// There can be at most one line start per source byte plus the initial
-    /// zero. The file cache reserves this full amount before retaining an
-    /// entry, so building the lazy index never grows accounted cache memory.
-    pub(crate) fn max_heap_bytes(source_len: usize) -> Option<u64> {
-        u64::try_from(source_len)
+    pub(crate) fn newline_count(source: &[u8]) -> usize {
+        memchr::memchr_iter(b'\n', source).count()
+    }
+
+    /// One initial offset plus one per newline, including a trailing newline.
+    pub(crate) fn reserved_bytes(newline_count: usize) -> Option<u64> {
+        u64::try_from(newline_count)
             .ok()?
             .checked_add(1)?
             .checked_mul(size_of::<u32>() as u64)
@@ -35,9 +35,11 @@ impl LineIndex {
 
     /// Build the index for `source` in two SIMD-accelerated passes.
     pub fn new(source: &[u8]) -> Self {
-        // Count first so the boxed table has no spare Vec capacity. This makes
-        // its retained allocation exact and bounded by `max_heap_bytes`.
-        let newline_count = memchr::memchr_iter(b'\n', source).count();
+        Self::with_newline_count(source, Self::newline_count(source))
+    }
+
+    /// Reuse the count already computed for a cached source's reservation.
+    pub(crate) fn with_newline_count(source: &[u8], newline_count: usize) -> Self {
         let mut line_starts = Vec::with_capacity(newline_count + 1);
         line_starts.push(0u32);
         for pos in memchr::memchr_iter(b'\n', source) {
@@ -133,11 +135,16 @@ mod tests {
     }
 
     #[test]
-    fn heap_allocation_is_exact_and_bounded_by_source_length() {
+    fn heap_allocation_matches_the_newline_reservation() {
         let source = b"\n\nnot-a-newline\n";
         let idx = LineIndex::new(source);
 
         assert_eq!(idx.heap_bytes(), 4 * 4);
-        assert!(idx.heap_bytes() <= LineIndex::max_heap_bytes(source.len()).unwrap());
+        assert_eq!(
+            Some(idx.heap_bytes()),
+            LineIndex::reserved_bytes(LineIndex::newline_count(source))
+        );
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(LineIndex::reserved_bytes(usize::MAX), None);
     }
 }
