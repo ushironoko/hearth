@@ -37,6 +37,9 @@ Three surfaces, one core:
 - **Daemon + CLI** — `hearthd` (a resident server) and the thin `hearth` client,
   talking length-prefixed msgpack over a Unix socket.
 
+The [Pi extension](packages/pi/README.md) uses the Node.js binding in-process.
+It replaces six built-in tools and adds `hearth_graph` without a daemon.
+
 Dependency queries cover **30 extensions**: JavaScript/TypeScript, Vue and
 Rust, plus [best-effort local imports](crates/hearth-graph/README.md#local-dependency-resolution)
 for C/C++, Python, Ruby, Java, Haskell, Zig, shell scripts, Lua and PHP.
@@ -208,6 +211,7 @@ pnpm --filter @hearthdev/napi test            # the JS contract suite
 pnpm --filter @hearthdev/napi run smoke       # packaging smoke test
 pnpm --filter @hearthdev/napi run test:pi     # differential test vs pi's own edit
                                            # implementation; skips if pi is absent
+pnpm run test:pi-extension                  # Pi package: typecheck + Bun/Node tests
 bash scripts/verify-tarball.sh             # pack + install + run against that copy
 ```
 

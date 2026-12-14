@@ -184,6 +184,10 @@ jobs:
           bun crates/hearth-napi/__test__/contract.mjs
           bun crates/hearth-napi/smoke.mjs
 
+      - name: Pi extension (published addon)
+        if: matrix.node == 24
+        run: pnpm run test:pi-extension
+
   tarball:
     name: packed tarball (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
