@@ -1,0 +1,119 @@
+name: Release @hearthdev/pi
+
+on:
+  push:
+    tags: ["pi-v*"]
+  workflow_dispatch: {} # Verify and upload the package only, even on a tag.
+
+permissions: {}
+
+concurrency:
+  group: release-pi-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: pack and test the Pi extension
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.digest.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+
+      - name: Set the package version from a stable Pi release tag
+        if: github.ref_type == 'tag'
+        working-directory: packages/pi
+        run: |
+          set -euo pipefail
+          if [[ ! "$GITHUB_REF_NAME" =~ ^pi-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo 'Expected pi-vMAJOR.MINOR.PATCH' >&2
+            exit 1
+          fi
+          npm version "${GITHUB_REF_NAME#pi-v}" --no-git-tag-version --allow-same-version --ignore-scripts
+
+      - run: pnpm install --frozen-lockfile
+      - name: Pack the extension without its development dependencies
+        working-directory: packages/pi
+        run: |
+          archive=$(npm pack --ignore-scripts)
+          mv "$archive" "$GITHUB_WORKSPACE/pi.tgz"
+      - name: Verify package identity and record the digest before testing
+        id: digest
+        run: |
+          set -euo pipefail
+          tar -xOf pi.tgz package/package.json | node -e '
+            const pkg = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            if (pkg.name !== "@hearthdev/pi" || pkg.private) throw new Error("Unexpected package");
+            if (process.env.GITHUB_REF_TYPE === "tag" && "pi-v" + pkg.version !== process.env.GITHUB_REF_NAME)
+              throw new Error("Package version does not match tag");
+          '
+          echo "sha256=$(sha256sum pi.tgz | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - name: Typecheck and test the exact release tarball in Pi
+        env:
+          HEARTH_PI_TARBALL: ${{ github.workspace }}/pi.tgz
+        run: pnpm run test:pi-extension
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pi-package
+          path: pi.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish the verified tarball to npm
+    needs: verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/pi-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm-publish-pi
+    permissions:
+      id-token: write
+    steps:
+      # No checkout, dependency install, registry-url or npm token in this job.
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: pi-package
+      - name: Check integrity and publish via npm trusted publishing
+        env:
+          SHA256: ${{ needs.verify.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          printf '%s  pi.tgz\n' "$SHA256" | sha256sum --check -
+          test -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}"
+          test "$(printf '%s\n' 11.5.1 "$(npm --version)" | sort -V | head -1)" = 11.5.1
+          if npm config list | grep ':_authToken' >/dev/null; then
+            echo 'Refusing to publish with a configured registry token' >&2
+            exit 1
+          fi
+          npm publish ./pi.tgz --ignore-scripts --access public --registry=https://registry.npmjs.org/
+
+  github-release:
+    name: create GitHub release
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Release the existing tag without changing the repository latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false --generate-notes

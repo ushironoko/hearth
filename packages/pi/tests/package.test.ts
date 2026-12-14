@@ -8,11 +8,14 @@ test("Pi discovers the packed extension with only its runtime dependency", async
   const root = resolve(import.meta.dir, "..");
   const temp = await mkdtemp(join(tmpdir(), "hearth-pi-package-"));
   try {
-    const tarball = join(temp, "pi.tgz");
-    execFileSync("pnpm", ["pack", "--out", tarball], {
-      cwd: root,
-      timeout: 10000,
-    });
+    // Release CI supplies the exact archive passed to npm publish.
+    const tarball = process.env.HEARTH_PI_TARBALL ?? join(temp, "pi.tgz");
+    if (process.env.HEARTH_PI_TARBALL === undefined) {
+      execFileSync("pnpm", ["pack", "--out", tarball], {
+        cwd: root,
+        timeout: 10000,
+      });
+    }
     execFileSync("tar", ["-xzf", tarball, "-C", temp]);
     // Do not link the workspace node_modules: Pi must supply its own peers.
     const scope = join(temp, "node_modules/@hearthdev");

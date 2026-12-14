@@ -3,13 +3,45 @@
 **A resident, all-in-one agent-tool orchestrator.** `read`, `write`, `edit`,
 `bash`, `grep`, `find`, and `graph` are served by one warm, long-lived engine that bundles a file
 cache, a directory-walk cache, and a warm-shell pool — all shared across every
-tool and reachable from native Rust, from Node.js (napi-rs), and over a
-Unix-socket daemon + CLI.
+tool. Use Hearth in [Pi](#use-hearth-in-pi), embed it in Rust or Node.js,
+or connect to a Unix-socket daemon from the CLI.
 
 Built in Rust, inspired by the *corsa-bind* orchestration model and the
 *vize_carton* performance substrate.
 
 ---
+
+## Use Hearth in Pi
+
+Install [**`@hearthdev/pi`**](https://www.npmjs.com/package/@hearthdev/pi)
+with [Pi](https://pi.dev/) on Node.js 22.19+ (macOS or glibc Linux, x64 or
+arm64). It runs the prebuilt `@hearthdev/napi` addon inside Pi. No Rust build
+or daemon is required. Disable any previous `hearth-tools` installation or
+competing tool overrides first.
+
+```sh
+pi install npm:@hearthdev/pi
+pi --tools +grep,+find
+```
+
+To try it for one session without installing it, run
+`pi -e npm:@hearthdev/pi --tools +grep,+find`.
+
+Hearth replaces `read`, `write`, `edit`, `bash`, `grep`, and `find` without
+changing which built-ins are active. The `--tools` option above enables `grep`
+and `find` alongside Pi's defaults. `ls` stays built-in.
+
+The extension also enables **`hearth_graph`**. For example, in this repository,
+ask Pi: “Use `hearth_graph` with `rdeps` to find which modules import
+`packages/pi/src/engine.ts`.” Reads and grep matches warm the index in the
+background. The `status` operation reports progress without starting a project scan.
+
+Unlike the CLI, the extension enables `trustCache` and `warmShell` by default.
+After external edits, run `/hearth-clear-cache` in Pi. If another process
+regularly changes files, set `trustCache` to `false` in
+`~/.pi/agent/hearth-tools.local.json` and restart Pi. Hearth is not a sandbox:
+commands run with your OS permissions. See the [Pi extension guide](packages/pi/README.md)
+for configuration, tool limits, and optional child-process sharing.
 
 ## Overview
 
@@ -29,16 +61,15 @@ Every operation is cancellable: pass an `AbortSignal` and native work stops at
 its next safe point, with nothing left running once the promise settles. A cold
 `find` walk is one bounded non-preemptive step; warm filtering polls each entry.
 
-Three surfaces, one core:
+Four ways to use the same engine:
 
+- **Pi** — [`@hearthdev/pi`](packages/pi/README.md) adapts the Node.js binding
+  to Pi's tools, graph queries, and session lifecycle.
 - **Native Rust** — `hearth_tools::{read,write,edit,bash,grep,find,graph}(&Engine, &params)`.
 - **Node.js** — `@hearthdev/napi`'s `HearthEngine` class (typed sync + cancellable
   async methods, streaming `bash`).
 - **Daemon + CLI** — `hearthd` (a resident server) and the thin `hearth` client,
   talking length-prefixed msgpack over a Unix socket.
-
-The [Pi extension](packages/pi/README.md) uses the Node.js binding in-process.
-It replaces six built-in tools and adds `hearth_graph` without a daemon.
 
 Dependency queries cover **30 extensions**: JavaScript/TypeScript, Vue and
 Rust, plus [best-effort local imports](crates/hearth-graph/README.md#local-dependency-resolution)
@@ -81,7 +112,7 @@ security model.
 ## Why Hearth
 
 **A one-shot tool re-pays its cold costs on every invocation** — it re-walks the
-tree, re-parses `.gitignore`, re-opens and re-reads files, re-validates UTF-8,
+tree, re-parses ignore rules, re-opens and re-reads files, re-validates UTF-8,
 and spawns a fresh shell. **A resident server pays those once and reuses them**,
 across tools and across calls. That reuse is where — and only where — the speed
 comes from.
@@ -125,7 +156,7 @@ Where it doesn't:
 ```
                  ┌──────────────────────── one resident Engine ─────────────────────────┐
    native Rust ──┤  FileCache   — file contents cached, validated by mtime/size           │
-   napi (Node) ──┤  WalkCache   — bounded directory walk (+ root-local ignore) per root    │
+  Pi → Node-API ─┤  WalkCache   — bounded directory walk (+ root-local ignore) per root    │
    daemon/CLI  ──┤  WarmShells  — opt-in pooled shells for bash                            │
                  │  fs-watch    — best-effort proactive invalidation                       │
                  │  (caches are bounded by an LRU byte budget, so the daemon stays small)  │
@@ -164,7 +195,7 @@ connect to the same `hearthd`.
 - **Pipe-based warm-shell pool.** Persistent shells with a random 128-bit nonce
   marker on both streams and `eval`-wrapped commands (fast-fail on incomplete
   input); subshell-isolated, `/dev/null` stdin, timeout kills the group, and any
-  anomaly falls back to a fresh spawn.
+  indeterminate outcomes are reported without replaying the command.
 
 ### At the boundaries
 
@@ -185,18 +216,24 @@ connect to the same `hearthd`.
 
 ### Prerequisites
 
-- Rust **1.95** (pinned in `rust-toolchain.toml`)
-- Node ≥ 18 and **pnpm** (for the napi addon)
-- Optional for benchmarks: `hyperfine`, `ripgrep`, `bun`
+- Rust **1.95** (pinned in `rust-toolchain.toml`) for the Rust workspace and native addon
+- Node.js 22.19+ and **pnpm** (pinned in `package.json`) for workspace development
+- **Bun** for Pi extension tests and Bun benchmarks
+- Optional for benchmarks: `hyperfine`, `ripgrep`
 
 ### Build
 
 ```bash
+# JavaScript workspace, including the Pi extension
+pnpm install --frozen-lockfile
+
+# Try the Pi extension from source instead of the npm package (no Rust build)
+pi -e ./packages/pi
+
 # Rust workspace (CLI + daemon + core)
 cargo build --release
 
 # Node addon (@hearthdev/napi): generates index.js/.d.ts + the native .node
-pnpm install
 pnpm --filter @hearthdev/napi build          # or: build:debug
 ```
 
@@ -206,12 +243,15 @@ pnpm --filter @hearthdev/napi build          # or: build:debug
 cargo test --workspace --all-targets       # unit + contract suites
 cargo clippy --workspace --all-targets -- -D warnings
 
-# After building the addon (these all run on Bun too):
+# Pi extension: typecheck, Bun/Node tests, and a packed installation smoke test.
+# Uses the published addon and a local Pi dev dependency, not a Rust build.
+pnpm run test:pi-extension
+
+# After building the local addon:
 pnpm --filter @hearthdev/napi test            # the JS contract suite
 pnpm --filter @hearthdev/napi run smoke       # packaging smoke test
 pnpm --filter @hearthdev/napi run test:pi     # differential test vs pi's own edit
                                            # implementation; skips if pi is absent
-pnpm run test:pi-extension                  # Pi package: typecheck + Bun/Node tests
 bash scripts/verify-tarball.sh             # pack + install + run against that copy
 ```
 
@@ -299,8 +339,9 @@ let hits = grep(&engine, &GrepParams {
 
 ### Project layout
 
-| Crate | Role |
-|-------|------|
+| Component | Role |
+|-----------|------|
+| [`packages/pi`](packages/pi/README.md) | `@hearthdev/pi` — the Pi extension, built on `@hearthdev/napi`. |
 | `hearth-proto` | Shared request/response types (the one contract; `serde`, `camelCase`). |
 | `hearth-core`  | The resident `Engine`: the shared caches, warm-shells, and fs-watch. |
 | `hearth-graph` | The I/O-free language registry, symbol extraction, and code-index layer. |
@@ -312,8 +353,8 @@ let hits = grep(&engine, &GrepParams {
 
 ### Notes for contributors
 
-- The default is always correct; the fast paths (`--trust-cache`, `--warm-shell`)
-  are opt-in and documented with their trade-offs.
+- The engine and CLI leave trusted caching and warm shells off by default.
+  The [Pi extension](packages/pi/README.md#configuration) opts into both.
 - Benchmarks are held to a fair standard (sync-vs-sync, path-set equality,
   atomicity caveats) — see `docs/BENCHMARKS.md` before quoting a number, and
   `docs/BENCHMARKS.md#what-the-correctness-guarantees-cost` for what cancellation,
@@ -321,6 +362,8 @@ let hits = grep(&engine, &GrepParams {
 - `crates/hearth-napi/index.js` and `index.d.ts` are generated but **committed**:
   they are the package's public API surface, so a change to them belongs in a
   diff. CI fails if they drift from the Rust source.
+- `@hearthdev/pi` has its own [release process](packages/pi/README.md#releasing)
+  using `pi-v*` tags, independent of the native addon.
 - Publishing `@hearthdev/napi` is tag-driven; the procedure and the reasoning
   behind it live in [`.claude/skills/release-napi/`](.claude/skills/release-napi/SKILL.md).
 - Rust edition 2024, functional-leaning style, no hidden global state.
