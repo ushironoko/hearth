@@ -93,8 +93,7 @@ pub fn grep_cancellable(
             (files, idx, hit)
         };
 
-        // If a healthy watcher covers this root and trust_watch is on, warm
-        // hits skip the per-file freshness stat.
+        // Only explicit trust_cache mode skips per-file freshness checks.
         let trust = engine.stat_free(&root);
         let total_limit = params.max_total_count.unwrap_or(DEFAULT_MAX_MATCHES);
         let limiter = Some(Limiter::new(indices.len(), total_limit));
@@ -482,21 +481,20 @@ fn search_one(
         cancel,
     };
     // Search only bytes returned by the cache's bounded same-FD loader. This
-    // avoids a validation/reopen race against FIFOs or device nodes. Oversize,
-    // unreadable, and binary files are skipped.
+    // avoids a validation/reopen race against FIFOs or device nodes. Binary
+    // files are intentionally excluded; oversize and unreadable files are not.
     let searched_ok = match engine
         .files()
         .get_bounded_trusting(path, MAX_GREP_CACHE_BYTES, trust)
     {
         Ok(Some((entry, _hit))) => {
             if entry.is_binary() {
-                false
-            } else {
-                searcher
-                    .search_slice(matcher, entry.bytes(), &mut sink)
-                    .is_ok()
-                    && !sink.output_full
+                return (None, true);
             }
+            searcher
+                .search_slice(matcher, entry.bytes(), &mut sink)
+                .is_ok()
+                && !sink.output_full
         }
         Ok(None) | Err(_) => false,
     };

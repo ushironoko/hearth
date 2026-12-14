@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{engine, seed};
+use common::{engine, seed, trusting_engine};
 use hearth_core::{CancelToken, Engine, EngineConfig};
 use hearth_proto::{ErrorKind, FindParams};
 use hearth_tools::{find, find_cancellable};
@@ -247,10 +247,39 @@ fn malformed_ignore_is_an_io_error_and_is_not_cached() {
 }
 
 #[test]
-fn explicit_invalidation_refreshes_a_warm_find() {
+fn warm_find_detects_external_changes_in_nested_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("src");
+    std::fs::create_dir(&nested).unwrap();
+    let eng = engine(dir.path());
+    let p = params(dir.path(), "*.txt");
+    // Force distinct mtimes even on filesystems with coarse clock resolution.
+    let age = || {
+        std::fs::File::open(&nested)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap()
+    };
+    age();
+    assert!(find(&eng, &p).unwrap().paths.is_empty());
+    assert!(find(&eng, &p).unwrap().walk_cache_hit);
+    seed(&nested, "new.txt", "");
+    let created = find(&eng, &p).unwrap();
+    assert!(!created.walk_cache_hit);
+    assert_eq!(created.paths, ["src/new.txt"]);
+    std::fs::rename(nested.join("new.txt"), nested.join("renamed.txt")).unwrap();
+    age();
+    assert_eq!(find(&eng, &p).unwrap().paths, ["src/renamed.txt"]);
+    std::fs::remove_file(nested.join("renamed.txt")).unwrap();
+    assert!(find(&eng, &p).unwrap().paths.is_empty());
+    assert!(find(&eng, &p).unwrap().walk_cache_hit);
+}
+
+#[test]
+fn explicit_invalidation_refreshes_a_trusted_warm_find() {
     let dir = tempfile::tempdir().unwrap();
     seed(dir.path(), "before.txt", "");
-    let eng = engine(dir.path());
+    let eng = trusting_engine(dir.path());
     let p = params(dir.path(), "*.txt");
     assert_eq!(find(&eng, &p).unwrap().paths, vec!["before.txt"]);
     seed(dir.path(), "after.txt", "");

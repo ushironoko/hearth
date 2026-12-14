@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{abs, seed, trusting_engine};
+use common::{abs, engine, seed, trusting_engine};
 use hearth_proto::*;
 use hearth_tools::{bash, edit_batch, grep, read, write};
 use std::path::Path;
@@ -23,6 +23,24 @@ fn files_found(eng: &hearth_core::Engine, root: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+#[test]
+fn default_grep_refreshes_a_warm_walk_after_external_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = engine(dir.path());
+    let params = GrepParams::new("marker", dir.path().display().to_string());
+    std::fs::File::open(dir.path())
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert_eq!(grep(&eng, &params).unwrap().total_matches, 0);
+    assert!(grep(&eng, &params).unwrap().walk_cache_hit);
+    seed(dir.path(), "external.txt", "marker\n");
+    let result = grep(&eng, &params).unwrap();
+    assert!(!result.walk_cache_hit);
+    assert_eq!(result.total_matches, 1);
+    assert!(grep(&eng, &params).unwrap().walk_cache_hit);
 }
 
 #[test]

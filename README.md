@@ -179,14 +179,14 @@ connect to the same `hearthd`.
 ### The mechanisms that make it fast
 
 - **Cached walk find + cached-bytes grep.** The sorted file/directory/symlink
-  snapshot and root-local ignore parse happen once (`WalkCache`); `find`
-  re-filters it in memory for every glob, while files ≤ 4 MiB are searched straight from the
-  `FileCache` (`search_slice`), so a repeated search does **zero** `open`/`read`
-  syscalls — only one `stat` per file for coherence.
+  snapshot and root-local ignore parse are cached (`WalkCache`). Warm searches
+  check directory metadata to detect creates, deletes and renames. `find`
+  re-filters the snapshot in memory for each glob, while `grep` searches warm
+  `FileCache` bytes directly (`search_slice`) after a per-file `stat`.
 - **UTF-8-validity-cached read.** A warm `read` is a `stat`, an `Arc` clone, and
   one copy — validity is validated once and cached, so it skips the re-validation
   a fresh `read_to_string` pays.
-- **`--trust-cache` (opt-in).** Skips even the per-file `stat` on warm hits under
+- **`--trust-cache` (opt-in).** Skips file and directory freshness checks under
   a single-writer assumption (Hearth owns the workspace); this is the dominant
   warm-grep cost, so removing it takes warm grep from 1.97 ms → 0.58 ms.
 - **Arena grep sink.** Matched lines are appended to one growing buffer + spans,

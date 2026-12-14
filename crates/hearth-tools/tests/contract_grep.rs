@@ -27,6 +27,30 @@ fn base(dir: &std::path::Path) -> GrepParams {
 }
 
 #[test]
+fn binary_files_are_normal_skips_but_oversize_files_are_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+    seed(dir.path(), "text.txt", "needle\n");
+    seed(dir.path(), "binary.bin", "\0needle\n");
+    let eng = engine(dir.path());
+    let mut params = base(dir.path());
+    let mixed = grep(&eng, &params).unwrap();
+    assert_eq!(mixed.total_matches, 1);
+    assert!(mixed.files[0].path.ends_with("text.txt"));
+    assert!(!mixed.incomplete);
+
+    params.globs = vec!["*.bin".into()];
+    let binary = grep(&eng, &params).unwrap();
+    assert_eq!(binary.total_matches, 0);
+    assert!(!binary.incomplete);
+
+    std::fs::File::create(dir.path().join("binary.bin"))
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(grep(&eng, &params).unwrap().incomplete);
+}
+
+#[test]
 fn global_limit_is_deterministic_and_takes_the_first_matches_in_path_order() {
     let dir = tempfile::tempdir().unwrap();
     tree(dir.path());

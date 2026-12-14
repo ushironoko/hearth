@@ -637,13 +637,14 @@ pub struct GrepResult {
     pub files: Vec<FileMatches>,
     /// Total matching lines across all returned files.
     pub total_matches: u64,
-    /// Number of files searched (after ignore/glob filtering).
+    /// Number of files attempted after filtering, including binary skips.
     pub files_searched: u64,
     /// True when the directory walk was served from the warm walk cache.
     pub walk_cache_hit: bool,
     /// True when `maxTotalCount` capped the result. More matches exist.
     pub limit_reached: bool,
     /// True when at least one selected file could not be searched completely.
+    /// Intentionally skipped binary files do not make the search incomplete.
     #[serde(default)]
     pub incomplete: bool,
     /// The resolved search root, so a caller can relativize `files[].path`

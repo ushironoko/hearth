@@ -3,8 +3,8 @@
 //! Enumerating a tree — honoring `.gitignore`, hidden rules, and symlink policy
 //! — is the cold cost a one-shot `rg` pays on *every* invocation. Here the file
 //! list is walked once (in parallel, ripgrep-style) and cached per
-//! `(root, ignore-config)`. Later searches over the same tree skip the walk
-//! entirely and just re-filter the cached list by glob in memory.
+//! `(root, ignore-config)`. Warm searches validate directory metadata instead
+//! of enumerating entries, then re-filter the cached list by glob in memory.
 
 use crate::CancelToken;
 use crate::pathlock::mutation_key;
@@ -13,6 +13,7 @@ use hearth_proto::ToolResult;
 use ignore::{WalkBuilder, WalkState};
 use parking_lot::Mutex;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,6 +61,29 @@ impl WalkFailure {
     }
 }
 
+/// Detect entry changes and replacement of a directory at the same path.
+#[derive(PartialEq, Eq)]
+struct DirectoryStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl DirectoryStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        meta.is_dir().then(|| Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
 /// A cached enumeration of the entries under one root.
 pub struct WalkEntry {
     pub root: PathBuf,
@@ -78,6 +102,8 @@ pub struct WalkEntry {
     /// [`Self::failure`] for a typed cause when this is false.
     pub complete: bool,
     retained_path_bytes: usize,
+    /// Root first, then in `directories` order. Empty in trusted mode.
+    directory_stamps: Vec<DirectoryStamp>,
     last_access: AtomicU64,
 }
 
@@ -89,6 +115,7 @@ pub struct WalkCache {
     max_path_bytes: usize,
     max_resident_path_bytes: usize,
     max_visited_entries: usize,
+    trust_cache: bool,
     clock: AtomicU64,
     /// Serializes insert/evict and invalidation so the count cap is restored
     /// synchronously before a mutation returns.
@@ -120,11 +147,46 @@ impl WalkCache {
             max_path_bytes,
             max_resident_path_bytes: max_path_bytes,
             max_visited_entries: max_files,
+            trust_cache: false,
             clock: AtomicU64::new(1),
             mutation: Mutex::new(()),
             build: Mutex::new(()),
             generation: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn with_trust_cache(mut self, trust_cache: bool) -> Self {
+        self.trust_cache = trust_cache;
+        self
+    }
+
+    fn cached(&self, key: &CacheKey, cancel: &CancelToken) -> ToolResult<Option<Arc<WalkEntry>>> {
+        // Never hold a map shard across filesystem I/O. An invalidation or a
+        // concurrent rebuild may replace the snapshot while we validate it.
+        let Some(entry) = self.map.get(key).map(|e| Arc::clone(e.value())) else {
+            return Ok(None);
+        };
+        if !self.trust_cache {
+            let dirs = std::iter::once(&entry.root).chain(entry.directories.iter());
+            for (path, stamp) in dirs.zip(&entry.directory_stamps) {
+                cancel.check()?;
+                if DirectoryStamp::read(path).as_ref() != Some(stamp) {
+                    let _mutation = self.mutation.lock();
+                    self.map
+                        .remove_if(key, |_, current| Arc::ptr_eq(current, &entry));
+                    return Ok(None);
+                }
+            }
+            if !self
+                .map
+                .get(key)
+                .is_some_and(|e| Arc::ptr_eq(e.value(), &entry))
+            {
+                return Ok(None);
+            }
+        }
+        self.touch(&entry);
+        Ok(Some(entry))
     }
 
     fn touch(&self, entry: &WalkEntry) {
@@ -155,10 +217,9 @@ impl WalkCache {
             identity: mutation_key(root),
             opts,
         };
-        if let Some(entry) = self.map.get(&key) {
-            self.touch(entry.value());
+        if let Some(entry) = self.cached(&key, cancel)? {
             crate::profiler::count("cache.walk.hit", 1);
-            return Ok((Arc::clone(entry.value()), true));
+            return Ok((entry, true));
         }
         crate::profiler::count("cache.walk.miss", 1);
         let _build = if cancel.is_live() {
@@ -172,12 +233,12 @@ impl WalkCache {
             self.build.lock()
         };
         cancel.check()?;
-        if let Some(entry) = self.map.get(&key) {
-            self.touch(entry.value());
-            return Ok((Arc::clone(entry.value()), true));
+        if let Some(entry) = self.cached(&key, cancel)? {
+            return Ok((entry, true));
         }
         let generation = self.generation.load(Ordering::Acquire);
-        let (files, directories, symlinks, failure) = self.build(root, opts);
+        let mut directory_stamps = Vec::new();
+        let (files, directories, symlinks, failure) = self.build(root, opts, &mut directory_stamps);
         let retained_path_bytes = files
             .iter()
             .chain(&directories)
@@ -193,6 +254,7 @@ impl WalkCache {
             failure,
             complete,
             retained_path_bytes,
+            directory_stamps,
             last_access: AtomicU64::new(0),
         });
         self.touch(&entry);
@@ -201,12 +263,13 @@ impl WalkCache {
         if self.generation.load(Ordering::Acquire) != generation {
             return Ok((entry, false));
         }
-        if self.max_entries == 0 || entry.failure.is_some() {
+        // Missing metadata (e.g. a concurrent removal) must not leave a
+        // snapshot with unchecked directories. Only the build lock inserts.
+        if self.max_entries == 0
+            || entry.failure.is_some()
+            || (!self.trust_cache && entry.directory_stamps.len() != entry.directories.len() + 1)
+        {
             return Ok((entry, false));
-        }
-        if let Some(existing) = self.map.get(&key) {
-            self.touch(existing.value());
-            return Ok((Arc::clone(existing.value()), true));
         }
         self.map.insert(key, Arc::clone(&entry));
         self.evict_locked();
@@ -271,6 +334,7 @@ impl WalkCache {
         &self,
         root: &Path,
         opts: WalkKey,
+        directory_stamps: &mut Vec<DirectoryStamp>,
     ) -> (
         Vec<PathBuf>,
         Vec<PathBuf>,
@@ -286,11 +350,16 @@ impl WalkCache {
         if let Err(failure) = self.preflight(root, opts) {
             return (Vec::new(), Vec::new(), Vec::new(), Some(failure));
         }
+        // Stamp before enumerating children, not after the walk: otherwise
+        // a late create could be missed yet its new timestamp cached.
+        if !self.trust_cache {
+            directory_stamps.extend(DirectoryStamp::read(root));
+        }
         let mut builder = self.configured_builder(root, opts, opts.follow_symlinks);
 
         struct Sink {
             files: Vec<PathBuf>,
-            directories: Vec<PathBuf>,
+            directories: Vec<(PathBuf, Option<DirectoryStamp>)>,
             symlinks: Vec<PathBuf>,
             dangling_errors: Vec<PathBuf>,
             failures: Vec<WalkFailure>,
@@ -355,6 +424,11 @@ impl WalkCache {
                     entry.path_is_symlink() || file_type.is_some_and(|kind| kind.is_symlink());
                 let path = entry.into_path();
                 let path_bytes = path.as_os_str().len();
+                let stamp = if is_dir && !self.trust_cache {
+                    DirectoryStamp::read(&path)
+                } else {
+                    None
+                };
                 let mut sink = sink.lock();
                 if (is_file && sink.files.len() >= self.max_files)
                     || path_bytes > self.max_path_bytes.saturating_sub(sink.path_bytes)
@@ -367,7 +441,7 @@ impl WalkCache {
                     // slice: grep and graph have always consumed them here.
                     sink.files.push(path);
                 } else if is_dir {
-                    sink.directories.push(path);
+                    sink.directories.push((path, stamp));
                 } else if is_symlink {
                     sink.symlinks.push(path);
                 } else {
@@ -402,7 +476,7 @@ impl WalkCache {
             }
         }
         sink.files.sort_unstable();
-        sink.directories.sort_unstable();
+        sink.directories.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         sink.symlinks.sort_unstable();
         let Sink {
             files,
@@ -416,6 +490,13 @@ impl WalkCache {
             (sink_exhausted || exhausted.load(Ordering::Relaxed))
                 .then_some(WalkFailure::BudgetExceeded)
         });
+        let directories = directories
+            .into_iter()
+            .map(|(path, stamp)| {
+                directory_stamps.extend(stamp);
+                path
+            })
+            .collect();
         (files, directories, symlinks, failure)
     }
 

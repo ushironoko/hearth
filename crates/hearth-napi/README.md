@@ -257,9 +257,10 @@ direct `findAsync(params, signal)` callers retain the full cancellation contract
 
 ## Cache coherence
 
-`trustCache: true` skips the per-read freshness `stat`, which is where most of
-the warm-read speed comes from. It assumes Hearth is the only writer: changes
-made outside it stay cached until invalidated.
+By default, warm reads check file metadata, and warm `find` and `grep` walks
+check the root and each enumerated directory for structural changes.
+`trustCache: true` skips these checks. It assumes Hearth is the only writer:
+changes made outside it stay cached until invalidated.
 
 ```ts
 engine.invalidatePath("/abs/path/to/file");  // one file
@@ -269,9 +270,8 @@ engine.clearCaches();                        // everything
 
 After a shell command, `invalidateRoot(cwd)` is the sound choice: an arbitrary
 command can create, delete, rename or rewrite anything under its working
-directory. This also refreshes `find`'s warm structural snapshot; without
-watching or explicit invalidation, out-of-band file and empty-directory changes
-remain absent/present in that snapshot.
+directory. This also refreshes the walk snapshot after changes that directory
+metadata alone cannot detect, such as an in-place edit to `.ignore`.
 
 ## Documentation
 
