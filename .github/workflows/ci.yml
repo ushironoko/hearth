@@ -59,8 +59,8 @@ jobs:
           node-version: 24
           package-manager-cache: false
 
-      - name: Test release version validator
-        run: node --test scripts/verify-napi-release-versions.test.mjs
+      - name: Test release version and npm availability checks
+        run: node --test scripts/verify-napi-release-versions.test.mjs scripts/await-npm-availability.test.mjs
 
       # Static analysis of these workflows themselves: template injection,
       # credential persistence, unpinned actions, over-broad permissions.
