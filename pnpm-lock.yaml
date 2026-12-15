@@ -21,8 +21,8 @@ importers:
   packages/pi:
     dependencies:
       '@hearthdev/napi':
-        specifier: 0.3.4
-        version: 0.3.4
+        specifier: 0.3.6
+        version: 0.3.6
     devDependencies:
       '@earendil-works/pi-coding-agent':
         specifier: 1.10.0
@@ -190,34 +190,34 @@ packages:
       '@modelcontextprotocol/sdk':
         optional: true
 
-  '@hearthdev/napi-darwin-arm64@0.3.4':
-    resolution: {integrity: sha512-Ri0zkhrDaEqS79XygVpHMs18+ecY7efy0v/e1Do0Mbdv66xTWK39pPj1RvD66lgjvU37iKdIZTX54raZFItsrQ==}
+  '@hearthdev/napi-darwin-arm64@0.3.6':
+    resolution: {integrity: sha512-0uTW1H281Tfj3sfGeWX9TdqrrlLg7gILb/N9PDbxlyDtmpQ/V4KMN5262VNwuqzpmUHMNdDtqwYWQ9B84YxJ7w==}
     engines: {node: '>=18'}
     cpu: [arm64]
     os: [darwin]
 
-  '@hearthdev/napi-darwin-x64@0.3.4':
-    resolution: {integrity: sha512-ucaUGEsDA8VApmEXcudVcm8ac9hO2fa3OAFAB5Mj/Wvy/hCncGJmjlXpQ2mA8IcF3IFCsKjIDYiBelv8gN/c1A==}
+  '@hearthdev/napi-darwin-x64@0.3.6':
+    resolution: {integrity: sha512-PSlneSHZ0cUWSkHRgke/EzPlAXJ9zuP45U/vWf3L4gPe7kSazo/ui4KL0WECEjPS00Yh/dQMWwLcEsjmXFmC9g==}
     engines: {node: '>=18'}
     cpu: [x64]
     os: [darwin]
 
-  '@hearthdev/napi-linux-arm64-gnu@0.3.4':
-    resolution: {integrity: sha512-yi39m+XjPuQnWgQmMkYB39QtOtayNGXhMm8dd5y+yD2LJQygdHERbiAtaOzqWnwX/o+jIQC7mIhFoKfw90GzCw==}
+  '@hearthdev/napi-linux-arm64-gnu@0.3.6':
+    resolution: {integrity: sha512-mjfmE2zMgOvOu6pL1VhuYg4sKAIHZps5gHk4P7kA3IzeM3GVkUo6M2TCdSdQ2z7QtLnHShbvjJoJ7n3hR/enGQ==}
     engines: {node: '>=18'}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@hearthdev/napi-linux-x64-gnu@0.3.4':
-    resolution: {integrity: sha512-UlAifA/5bm4+9CLOMzWgd681QSCzwYIWcit14H5B4bhHStv6meXIxAdlU/HhZnbtb6vWP5oMwO2a//RYy8l5AQ==}
+  '@hearthdev/napi-linux-x64-gnu@0.3.6':
+    resolution: {integrity: sha512-qaqKYgMqU8w7Wa0CSitMvVsO4xXJbfGsqQM4faBrlhHBTBA3ZWF0QUz3TW2X9sVi6FwjogDLKeyFa2TId7NELw==}
     engines: {node: '>=18'}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@hearthdev/napi@0.3.4':
-    resolution: {integrity: sha512-TCxXMRlREnlqyPY2y8wMbA/gG/2JCAkWcFtnUVU868wqTacgXbnn02GG8PnBMrrb+MBoifj2NCpIj1g/XOD/1A==}
+  '@hearthdev/napi@0.3.6':
+    resolution: {integrity: sha512-DL3WxP8BbYD4ID2J5ilkdid9pg/+hDQNAbMaJoa3x9eb715Ijvys230sv3/ULRmj0OMsgtm3Urbdab0bwzmaHw==}
     engines: {node: '>=18'}
 
   '@inquirer/ansi@2.0.7':
@@ -1666,24 +1666,24 @@ snapshots:
       - supports-color
       - utf-8-validate
 
-  '@hearthdev/napi-darwin-arm64@0.3.4':
+  '@hearthdev/napi-darwin-arm64@0.3.6':
     optional: true
 
-  '@hearthdev/napi-darwin-x64@0.3.4':
+  '@hearthdev/napi-darwin-x64@0.3.6':
     optional: true
 
-  '@hearthdev/napi-linux-arm64-gnu@0.3.4':
+  '@hearthdev/napi-linux-arm64-gnu@0.3.6':
     optional: true
 
-  '@hearthdev/napi-linux-x64-gnu@0.3.4':
+  '@hearthdev/napi-linux-x64-gnu@0.3.6':
     optional: true
 
-  '@hearthdev/napi@0.3.4':
+  '@hearthdev/napi@0.3.6':
     optionalDependencies:
-      '@hearthdev/napi-darwin-arm64': 0.3.4
-      '@hearthdev/napi-darwin-x64': 0.3.4
-      '@hearthdev/napi-linux-arm64-gnu': 0.3.4
-      '@hearthdev/napi-linux-x64-gnu': 0.3.4
+      '@hearthdev/napi-darwin-arm64': 0.3.6
+      '@hearthdev/napi-darwin-x64': 0.3.6
+      '@hearthdev/napi-linux-arm64-gnu': 0.3.6
+      '@hearthdev/napi-linux-x64-gnu': 0.3.6
 
   '@inquirer/ansi@2.0.7': {}
 
