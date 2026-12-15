@@ -161,6 +161,28 @@ impl ModuleNode {
     }
 }
 
+/// A dependency borrowed from the graph, without cloning paths or import text.
+#[derive(Debug, Clone, Copy)]
+pub struct DepEdgeRef<'a> {
+    /// Importing file.
+    pub from: &'a str,
+    /// Resolution target with graph slots translated to paths.
+    pub to: EdgeTargetRef<'a>,
+    /// Import syntax and source location.
+    pub raw: &'a RawImport,
+}
+
+/// Borrowed counterpart of [`EdgeTargetOwned`].
+#[derive(Debug, Clone, Copy)]
+pub enum EdgeTargetRef<'a> {
+    /// Path of another module node.
+    Path(&'a str),
+    /// Package or other dependency outside the module graph.
+    External(&'a str),
+    /// Import that could not be resolved.
+    Unresolved(&'a UnresolvedReason),
+}
+
 /// One dependency edge materialized with paths instead of graph slots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DepEdge {
@@ -494,9 +516,10 @@ impl ModuleGraph {
             .nodes
             .iter()
             .flatten()
-            .flat_map(|node| node.config_dependencies.iter().cloned())
+            .flat_map(|node| &node.config_dependencies)
             .collect::<FxHashSet<_>>()
             .into_iter()
+            .cloned()
             .collect();
         dependencies.sort_unstable();
         dependencies
@@ -527,6 +550,48 @@ impl ModuleGraph {
     #[must_use]
     pub fn edge_count(&self) -> usize {
         self.nodes.iter().flatten().map(|node| node.out.len()).sum()
+    }
+
+    /// Forward guarantee without materializing edges or coverage.
+    #[must_use]
+    pub fn deps_guarantee_for(&self, path: &str) -> Option<Guarantee> {
+        Some(self.deps_guarantee(*self.by_path.get(path)?))
+    }
+
+    /// Outgoing edges in the same order as [`Self::deps`], without building
+    /// per-hop coverage. Multi-hop queries can account for reached nodes once.
+    #[must_use]
+    pub fn outgoing_edges(&self, path: &str) -> Option<Vec<DepEdgeRef<'_>>> {
+        let source = *self.by_path.get(path)?;
+        let mut edges: Vec<_> = self
+            .occupied(source)
+            .out
+            .iter()
+            .map(|edge| self.edge_ref(source, edge))
+            .collect();
+        sort_edge_refs(&mut edges);
+        Some(edges)
+    }
+
+    /// Like [`Self::rdeps_bounded`], but borrow edges without computing coverage.
+    #[must_use]
+    pub fn incoming_edges_bounded(&self, path: &str, limit: usize) -> Option<Vec<DepEdgeRef<'_>>> {
+        let target = *self.by_path.get(path)?;
+        let mut edges: Vec<_> = self
+            .occupied(target)
+            .rdeps
+            .iter()
+            .flat_map(|&source| {
+                self.occupied(source)
+                    .out
+                    .iter()
+                    .filter(move |edge| edge.target == EdgeTarget::Node(target))
+                    .map(move |edge| self.edge_ref(source, edge))
+            })
+            .take(limit)
+            .collect();
+        sort_edge_refs(&mut edges);
+        Some(edges)
     }
 
     /// Returns direct outgoing dependencies for `path`.
@@ -834,16 +899,28 @@ impl ModuleGraph {
         }
     }
 
-    fn owned_edge(&self, source: u32, edge: &ImportEdge) -> DepEdge {
-        let raw = &edge.raw;
+    fn edge_ref<'a>(&'a self, source: u32, edge: &'a ImportEdge) -> DepEdgeRef<'a> {
         let to = match &edge.target {
-            EdgeTarget::Node(target) => EdgeTargetOwned::Path(self.occupied(*target).path.clone()),
-            EdgeTarget::External(package) => EdgeTargetOwned::External(package.clone()),
-            EdgeTarget::Unresolved(reason) => EdgeTargetOwned::Unresolved(reason.clone()),
+            EdgeTarget::Node(target) => EdgeTargetRef::Path(&self.occupied(*target).path),
+            EdgeTarget::External(package) => EdgeTargetRef::External(package),
+            EdgeTarget::Unresolved(reason) => EdgeTargetRef::Unresolved(reason),
         };
-        DepEdge {
-            from: self.occupied(source).path.clone(),
+        DepEdgeRef {
+            from: &self.occupied(source).path,
             to,
+            raw: &edge.raw,
+        }
+    }
+
+    fn owned_edge(&self, source: u32, edge: &ImportEdge) -> DepEdge {
+        let DepEdgeRef { from, to, raw } = self.edge_ref(source, edge);
+        DepEdge {
+            from: from.into(),
+            to: match to {
+                EdgeTargetRef::Path(path) => EdgeTargetOwned::Path(path.into()),
+                EdgeTargetRef::External(package) => EdgeTargetOwned::External(package.into()),
+                EdgeTargetRef::Unresolved(reason) => EdgeTargetOwned::Unresolved(reason.clone()),
+            },
             specifier: raw.specifier.clone(),
             kind: raw.kind,
             line: raw.line,
@@ -917,6 +994,16 @@ fn targets_from_edges(edges: &[ImportEdge]) -> FxHashSet<u32> {
             EdgeTarget::External(_) | EdgeTarget::Unresolved(_) => None,
         })
         .collect()
+}
+
+fn sort_edge_refs(edges: &mut [DepEdgeRef<'_>]) {
+    edges.sort_by(|a, b| {
+        a.from
+            .cmp(b.from)
+            .then_with(|| a.raw.line.cmp(&b.raw.line))
+            .then_with(|| a.raw.span.cmp(&b.raw.span))
+            .then_with(|| a.raw.specifier.cmp(&b.raw.specifier))
+    });
 }
 
 fn sort_edges(edges: &mut [DepEdge]) {

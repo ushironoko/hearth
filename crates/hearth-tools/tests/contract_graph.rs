@@ -1991,6 +1991,88 @@ fn verification_10b_subset_freshness_never_covers_the_walk_universe() {
 }
 
 #[test]
+fn depth_traversal_expands_shared_nodes_once_but_preserves_every_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let a = seed(
+        &root,
+        "a.ts",
+        "import './c';\nimport './b';\nimport './c';\n",
+    );
+    let b = seed(&root, "b.ts", "import './d';\n");
+    let c = seed(&root, "c.ts", "import './d';\n");
+    let d = seed(&root, "d.ts", "import './a';\n");
+    let eng = engine(&root);
+    let mut query = params(
+        &root,
+        GraphOp::Deps {
+            path: a.clone(),
+            depth: 2,
+        },
+    );
+    let shallow = graph(&eng, &query).unwrap();
+    assert_eq!(dep_targets(&shallow), [&c, &b, &c, &d, &d]);
+    let GraphOutput::Deps(deps) = shallow.output else {
+        unreachable!()
+    };
+    assert_eq!(deps.coverage.analyzed, 4);
+    assert!(deps.coverage.basis.is_empty());
+
+    query.max_stale_ms = Some(u64::MAX);
+    query.include_basis = true;
+    query.op = GraphOp::Deps {
+        path: a.clone(),
+        depth: 4,
+    };
+    let deep = graph(&eng, &query).unwrap();
+    assert!(!deep.meta.swept);
+    assert_eq!(dep_targets(&deep), [&c, &b, &c, &d, &d, &a]);
+    let GraphOutput::Deps(deps) = deep.output else {
+        unreachable!()
+    };
+    assert_eq!(deps.edges[5].to_node_id.as_ref(), Some(&deps.node.node_id));
+    let basis: Vec<_> = deps
+        .coverage
+        .basis
+        .iter()
+        .map(|entry| &entry.path)
+        .collect();
+    assert_eq!(basis, [&a, &b, &c, &d]);
+
+    query.op = GraphOp::Rdeps {
+        path: a.clone(),
+        depth: 4,
+        verify: false,
+    };
+    let GraphOutput::Rdeps(reverse) = graph(&eng, &query).unwrap().output else {
+        unreachable!()
+    };
+    let importers: Vec<_> = reverse
+        .importers
+        .iter()
+        .map(|entry| (&entry.node.path, entry.line))
+        .collect();
+    assert_eq!(
+        importers,
+        [(&a, 2), (&a, 1), (&a, 3), (&b, 1), (&c, 1), (&d, 1)]
+    );
+    assert_eq!(reverse.coverage, deps.coverage);
+
+    query.op = GraphOp::Neighborhood {
+        path: a.clone(),
+        depth: 1,
+    };
+    let GraphOutput::Neighborhood(around) = graph(&eng, &query).unwrap().output else {
+        unreachable!()
+    };
+    assert_eq!(around.coverage, deps.coverage);
+    let nodes: Vec<_> = around.nodes.iter().map(|node| &node.path).collect();
+    assert_eq!(nodes, [&a, &b, &c, &d]);
+    let sources: Vec<_> = around.edges.iter().map(|edge| &edge.from).collect();
+    assert_eq!(sources, [&a, &a, &a, &b, &c, &d]);
+}
+
+#[test]
 fn files_view_deps_excludes_out_of_view_targets_and_coverage() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
