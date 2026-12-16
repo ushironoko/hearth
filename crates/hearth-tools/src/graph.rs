@@ -11,8 +11,8 @@ use dashmap::DashMap;
 use hearth_core::cache::{FileEntry, WalkKey};
 use hearth_core::{CancelToken, Engine, profile};
 use hearth_graph::graph::{
-    Coverage, DepEdge, EdgeTargetOwned, Guarantee, ModuleGraph, ModuleNode, NodeState,
-    UpsertOutcome as GraphUpsertOutcome,
+    DepEdge, DepEdgeRef, EdgeTargetOwned, EdgeTargetRef, Guarantee, ModuleGraph, ModuleNode,
+    NodeState, UpsertOutcome as GraphUpsertOutcome,
 };
 use hearth_graph::{
     CancelSignal, FileAnalysis, FileSymbols, ImportKind, JsResolveOptions, LanguageRegistry,
@@ -1597,13 +1597,17 @@ fn sweep_and_answer(
             }
             graph.set_universe_complete(universe_complete);
         }
-        let config_dependencies = tracked_config_dependencies(root_path, &state.graph);
-        config_records
-            .retain(|dependency, _| config_dependencies.binary_search(dependency).is_ok());
-        for dependency in config_dependencies {
+        // The snapshot already covered every config path unless this sweep
+        // changed the edges (the generation check above fences repairs).
+        if topology_changed {
+            let config_dependencies = tracked_config_dependencies(root_path, &state.graph);
             config_records
-                .entry(dependency.clone())
-                .or_insert_with(|| stat_record(Path::new(dependency.as_str())));
+                .retain(|dependency, _| config_dependencies.binary_search(dependency).is_ok());
+            for dependency in config_dependencies {
+                config_records
+                    .entry(dependency.clone())
+                    .or_insert_with(|| stat_record(Path::new(dependency.as_str())));
+            }
         }
         state.records = records;
         state.config_records = config_records;
@@ -1699,37 +1703,26 @@ struct SweepSnapshot {
     config_dependencies: Vec<CompactString>,
     last_seen_invalidation: u64,
     graph_generation: u64,
-    indexed_hashes: FxHashMap<CompactString, u64>,
-    indexed_paths: FxHashSet<CompactString>,
-    partial_paths: FxHashSet<CompactString>,
+    // Keep partial nodes for deletion detection, but never reuse their hash.
+    indexed_files: FxHashMap<CompactString, Option<u64>>,
 }
 
 fn sweep_snapshot(root: &Path, state: &RootState) -> SweepSnapshot {
-    let indexed_hashes = state
-        .index
-        .paths()
-        .filter_map(|path| {
-            state
-                .index
-                .file_hash(path)
-                .map(|hash| (CompactString::from(path), hash))
-        })
-        .collect();
-    let indexed_paths = state.index.paths().map(CompactString::from).collect();
     let resolver_generation = state.graph.resolver_generation();
-    let partial_paths = state
+    let indexed_files = state
         .index
         .paths()
-        .filter(|path| {
-            state
+        .map(|path| {
+            let hash = state
                 .graph
                 .node(absolute_graph_path(root, path).as_str())
-                .is_none_or(|node| {
-                    !node.imports_complete()
-                        || node.resolved_generation() != Some(resolver_generation)
+                .filter(|node| {
+                    node.imports_complete()
+                        && node.resolved_generation() == Some(resolver_generation)
                 })
+                .and_then(|_| state.index.file_hash(path));
+            (CompactString::from(path), hash)
         })
-        .map(CompactString::from)
         .collect();
     SweepSnapshot {
         records: state.records.clone(),
@@ -1737,9 +1730,7 @@ fn sweep_snapshot(root: &Path, state: &RootState) -> SweepSnapshot {
         config_dependencies: tracked_config_dependencies(root, &state.graph),
         last_seen_invalidation: state.last_seen_invalidation,
         graph_generation: state.graph_generation,
-        indexed_hashes,
-        indexed_paths,
-        partial_paths,
+        indexed_files,
     }
 }
 
@@ -1839,7 +1830,7 @@ fn build_sweep_delta(
             .collect::<ToolResult<_>>()?;
         paths.sort_unstable();
         paths.dedup();
-        (paths, false)
+        (Arc::new(paths), false)
     } else {
         let key = WalkKey {
             respect_gitignore: params.respect_gitignore,
@@ -1854,7 +1845,7 @@ fn build_sweep_delta(
                 "graph implicit universe exceeds 100000 files",
             ));
         }
-        (entry.files.as_ref().clone(), hit)
+        (Arc::clone(&entry.files), hit)
     };
 
     if universe
@@ -1882,7 +1873,7 @@ fn build_sweep_delta(
     };
     let trust = engine.stat_free(root);
 
-    for path in &universe {
+    for path in universe.iter() {
         cancel.check()?;
         let (path, relative) = match classify_relative_path(root, path) {
             RelativePath::Inside { path, relative } => (path, relative),
@@ -1896,7 +1887,9 @@ fn build_sweep_delta(
                 continue;
             }
         };
-        relative_universe.insert(relative.clone());
+        if !caller_universe {
+            relative_universe.insert(relative.clone());
+        }
 
         if !registry.supports_symbols(&path) {
             counters.unsupported_files += 1;
@@ -1944,14 +1937,10 @@ fn build_sweep_delta(
             previous.mtime_ns == record.mtime_ns && previous.size == record.size
         });
         let hash = entry.content_hash();
-        let hash_matches = snapshot.indexed_hashes.get(relative.as_str()) == Some(&hash);
-        let graph_is_partial = snapshot.partial_paths.contains(relative.as_str());
+        let hash_matches = snapshot.indexed_files.get(relative.as_str()) == Some(&Some(hash));
         records.insert(relative.clone(), record);
 
-        if stat_matches && hash_matches && !graph_is_partial {
-            continue;
-        }
-        if hash_matches && !force_reindex && !graph_is_partial {
+        if hash_matches && (stat_matches || !force_reindex) {
             continue;
         }
 
@@ -1987,7 +1976,7 @@ fn build_sweep_delta(
     }
 
     if !caller_universe {
-        for path in snapshot.indexed_paths {
+        for path in snapshot.indexed_files.into_keys() {
             if !relative_universe.contains(path.as_str()) {
                 records.remove(path.as_str());
                 removes.insert(path);
@@ -2024,23 +2013,33 @@ fn answer_query(
             return Err(ToolError::internal("graph root is not initialized"));
         }
     }
-    let caller_view = query_filter(root, &params.files, None)?;
-    let filter = query_filter(root, &params.files, excluded)?;
+    let caller_view = query_filter(root, &params.files)?;
+    // Only the seed/symbol filter excludes files that failed revalidation.
+    // Traversal must still use the caller's original view.
+    let filtered;
+    let filter = if let (Some(view), Some(excluded)) = (&caller_view, excluded)
+        && !excluded.is_empty()
+    {
+        filtered = Some(view.difference(excluded).cloned().collect());
+        &filtered
+    } else {
+        &caller_view
+    };
     let (output, graph_guarantee) = match &params.op {
         GraphOp::Symbols { path } => (
-            GraphOutput::Symbols(file_symbols_result(root, state, path, &filter, false)?),
+            GraphOutput::Symbols(file_symbols_result(root, state, path, filter, false)?),
             None,
         ),
         GraphOp::Outline { path } => (
-            GraphOutput::Outline(file_outline_result(root, state, path, &filter)?),
+            GraphOutput::Outline(file_outline_result(root, state, path, filter)?),
             None,
         ),
         GraphOp::Search { query, limit } => (
-            GraphOutput::Search(search_result(root, state, query, *limit, &filter)),
+            GraphOutput::Search(search_result(root, state, query, *limit, filter)),
             None,
         ),
         GraphOp::Definitions { name, limit } => (
-            GraphOutput::Definitions(definitions_result(root, state, name, *limit, &filter)),
+            GraphOutput::Definitions(definitions_result(root, state, name, *limit, filter)),
             None,
         ),
         GraphOp::Deps { path, depth } => {
@@ -2050,7 +2049,7 @@ fn answer_query(
                 path,
                 *depth,
                 params.include_basis,
-                &filter,
+                filter,
                 caller_view.as_ref(),
             )?;
             if result.edges.len().saturating_add(result.unresolved.len())
@@ -2072,7 +2071,7 @@ fn answer_query(
                 path,
                 *depth,
                 params.include_basis,
-                &filter,
+                filter,
                 caller_view.as_ref(),
             )?;
             if result.importers.len() > MAX_GRAPH_RESULTS as usize
@@ -2094,7 +2093,7 @@ fn answer_query(
                 path,
                 *depth,
                 params.include_basis,
-                &filter,
+                filter,
                 caller_view.as_ref(),
             )?;
             if result.nodes.len().saturating_add(result.edges.len()) > MAX_GRAPH_RESULTS as usize
@@ -2131,17 +2130,10 @@ fn ready_answer(
         .map(|result| ReadyAnswer { result, freshness })
 }
 
-struct TraversedEdges {
-    edges: Vec<(DepEdge, Guarantee)>,
+struct Traversal<'a> {
+    paths: Vec<&'a str>,
+    edges: Vec<(DepEdgeRef<'a>, Guarantee)>,
     guarantee: Guarantee,
-    coverage: Coverage,
-}
-
-struct TraversedNeighborhood {
-    nodes: Vec<CompactString>,
-    edges: Vec<(DepEdge, Guarantee)>,
-    guarantee: Guarantee,
-    coverage: Coverage,
 }
 
 fn deps_result(
@@ -2153,23 +2145,24 @@ fn deps_result(
     filter: &Option<FxHashSet<CompactString>>,
     caller_view: Option<&FxHashSet<CompactString>>,
 ) -> ToolResult<(GraphDepsResult, Guarantee)> {
-    let (absolute, node) = query_graph_node(root, state, requested_path, filter)?;
-    let traversed = traverse_deps(&state.graph, root, absolute.as_str(), depth, caller_view)
-        .ok_or_else(|| ToolError::not_found(absolute.to_string()))?;
-    let mut edges = Vec::new();
+    let path = query_graph_node(root, state, requested_path, filter)?;
+    let mut traversed = traverse_deps(&state.graph, root, path, depth, caller_view)
+        .ok_or_else(|| ToolError::not_found(path.to_owned()))?;
+    let (mut nodes, coverage) = query_nodes(root, state, &mut traversed.paths, include_basis);
+    let mut edges = Vec::with_capacity(traversed.edges.len());
     let mut unresolved = Vec::new();
     for (edge, guarantee) in traversed.edges {
-        match map_dep_edge(root, state, edge, guarantee) {
+        match map_dep_edge(&nodes, edge, guarantee) {
             MappedDepEdge::Resolved(edge) => edges.push(edge),
             MappedDepEdge::Unresolved(import) => unresolved.push(import),
         }
     }
     Ok((
         GraphDepsResult {
-            node,
+            node: nodes.remove(path).expect("traversal includes the seed"),
             edges,
             unresolved,
-            coverage: graph_coverage(root, traversed.coverage, include_basis),
+            coverage,
         },
         traversed.guarantee,
     ))
@@ -2184,30 +2177,26 @@ fn rdeps_result(
     filter: &Option<FxHashSet<CompactString>>,
     caller_view: Option<&FxHashSet<CompactString>>,
 ) -> ToolResult<(GraphRdepsResult, Guarantee)> {
-    let (absolute, node) = query_graph_node(root, state, requested_path, filter)?;
-    let traversed = traverse_rdeps(&state.graph, root, absolute.as_str(), depth, caller_view)
-        .ok_or_else(|| ToolError::not_found(absolute.to_string()))?;
+    let path = query_graph_node(root, state, requested_path, filter)?;
+    let mut traversed = traverse_rdeps(&state.graph, root, path, depth, caller_view)
+        .ok_or_else(|| ToolError::not_found(path.to_owned()))?;
+    let (mut nodes, coverage) = query_nodes(root, state, &mut traversed.paths, include_basis);
     let mut importers = Vec::with_capacity(traversed.edges.len());
     for (edge, guarantee) in traversed.edges {
-        let importer = state
-            .graph
-            .node(edge.from.as_str())
-            .and_then(|node| graph_node(root, &state.index, node))
-            .ok_or_else(|| ToolError::not_found(edge.from.to_string()))?;
         importers.push(GraphRdepEntry {
-            node: importer,
-            specifier: Some(edge.specifier.to_string()),
-            line: u64::from(edge.line),
+            node: nodes[edge.from].clone(),
+            specifier: Some(edge.raw.specifier.to_string()),
+            line: u64::from(edge.raw.line),
             guarantee: wire_guarantee(guarantee),
         });
     }
     sort_rdep_entries(&mut importers);
     Ok((
         GraphRdepsResult {
-            node,
+            node: nodes.remove(path).expect("traversal includes the seed"),
             importers,
             verified: false,
-            coverage: graph_coverage(root, traversed.coverage, include_basis),
+            coverage,
         },
         traversed.guarantee,
     ))
@@ -2222,230 +2211,180 @@ fn neighborhood_result(
     filter: &Option<FxHashSet<CompactString>>,
     caller_view: Option<&FxHashSet<CompactString>>,
 ) -> ToolResult<(GraphNeighborhoodResult, Guarantee)> {
-    let (absolute, center) = query_graph_node(root, state, requested_path, filter)?;
-    let traversed =
-        traverse_neighborhood(&state.graph, root, absolute.as_str(), depth, caller_view)
-            .ok_or_else(|| ToolError::not_found(absolute.to_string()))?;
-    let nodes = traversed
-        .nodes
-        .iter()
-        .filter_map(|path| state.graph.node(path))
-        .filter_map(|node| graph_node(root, &state.index, node))
-        .collect();
+    let path = query_graph_node(root, state, requested_path, filter)?;
+    let mut traversed = traverse_neighborhood(&state.graph, root, path, depth, caller_view)
+        .ok_or_else(|| ToolError::not_found(path.to_owned()))?;
+    let (mut nodes, coverage) = query_nodes(root, state, &mut traversed.paths, include_basis);
+    let center = nodes[path].clone();
     let edges = traversed
         .edges
         .into_iter()
         .filter_map(
-            |(edge, guarantee)| match map_dep_edge(root, state, edge, guarantee) {
+            |(edge, guarantee)| match map_dep_edge(&nodes, edge, guarantee) {
                 MappedDepEdge::Resolved(edge) => Some(edge),
                 MappedDepEdge::Unresolved(_) => None,
             },
         )
+        .collect();
+    let nodes = traversed
+        .paths
+        .into_iter()
+        .map(|path| nodes.remove(path).expect("reached node must exist"))
         .collect();
     Ok((
         GraphNeighborhoodResult {
             center,
             nodes,
             edges,
-            coverage: graph_coverage(root, traversed.coverage, include_basis),
+            coverage,
         },
         traversed.guarantee,
     ))
 }
 
-fn traverse_deps(
-    graph: &ModuleGraph,
+fn traverse_deps<'a>(
+    graph: &'a ModuleGraph,
     root: &Path,
-    path: &str,
+    path: &'a str,
     depth: u32,
     caller_view: Option<&FxHashSet<CompactString>>,
-) -> Option<TraversedEdges> {
-    graph.node(path)?;
+) -> Option<Traversal<'a>> {
     let mut reached = FxHashSet::default();
-    reached.insert(CompactString::from(path));
-    if depth == 0 {
-        // Even an empty answer carries the queried node's structural
-        // guarantee — a constant Exact would mislabel Rust/opaque nodes.
-        let guarantee = graph.deps(path)?.guarantee;
-        return Some(TraversedEdges {
-            edges: Vec::new(),
-            guarantee,
-            coverage: coverage_for_paths(graph, &reached),
-        });
-    }
-
-    let mut queue = VecDeque::from([(CompactString::from(path), 0_u32)]);
-    let mut expanded = FxHashSet::default();
+    reached.insert(path);
     let mut edges = Vec::new();
-    let mut guarantee = Guarantee::Exact;
-    let mut escaped_view = false;
+    // Depth zero still carries the seed's structural guarantee.
+    let mut guarantee = graph.deps_guarantee_for(path)?;
+    let mut queue = VecDeque::from([(path, 0_u32)]);
     while let Some((current, distance)) = queue.pop_front() {
-        if !expanded.insert(current.clone()) {
-            continue;
+        if distance == depth {
+            break;
         }
-        if graph_path_escapes_view(root, current.as_str(), caller_view) {
-            escaped_view = true;
-            continue;
-        }
-        let deps = graph.deps(current.as_str())?;
-        guarantee = weakest_guarantee(guarantee, deps.guarantee);
-        for edge in deps.edges {
+        let source_guarantee = graph.deps_guarantee_for(current)?;
+        guarantee = weakest_guarantee(guarantee, source_guarantee);
+        for edge in graph.outgoing_edges(current)? {
             if edges.len() >= MAX_GRAPH_RESULTS as usize {
                 return None;
             }
-            if let EdgeTargetOwned::Path(target) = &edge.to {
-                if graph_path_escapes_view(root, target.as_str(), caller_view) {
-                    escaped_view = true;
+            if let EdgeTargetRef::Path(target) = edge.to {
+                if graph_path_escapes_view(root, target, caller_view) {
+                    guarantee = Guarantee::Approximate;
                     continue;
                 }
-                reached.insert(target.clone());
-                if distance + 1 < depth {
-                    queue.push_back((target.clone(), distance + 1));
+                // BFS discovers each node at its minimum distance. Retain all
+                // incoming edges, but never queue a shared target twice.
+                if reached.insert(target) && distance + 1 < depth {
+                    queue.push_back((target, distance + 1));
                 }
             }
-            edges.push((edge, deps.guarantee));
+            edges.push((edge, source_guarantee));
         }
     }
-    if escaped_view {
-        guarantee = Guarantee::Approximate;
-    }
-    Some(TraversedEdges {
+    Some(Traversal {
+        paths: reached.into_iter().collect(),
         edges,
         guarantee,
-        coverage: coverage_for_paths(graph, &reached),
     })
 }
 
-fn traverse_rdeps(
-    graph: &ModuleGraph,
+fn traverse_rdeps<'a>(
+    graph: &'a ModuleGraph,
     root: &Path,
-    path: &str,
+    path: &'a str,
     depth: u32,
     caller_view: Option<&FxHashSet<CompactString>>,
-) -> Option<TraversedEdges> {
-    graph.node(path)?;
+) -> Option<Traversal<'a>> {
     let mut reached = FxHashSet::default();
-    reached.insert(CompactString::from(path));
-    if depth == 0 {
-        // Reverse-dependency exactness is a root-wide property; an empty
-        // answer still must not claim more than the store can prove.
-        let guarantee = graph.rdeps_guarantee_for(path)?;
-        return Some(TraversedEdges {
-            edges: Vec::new(),
-            guarantee,
-            coverage: coverage_for_paths(graph, &reached),
-        });
-    }
-
-    let mut queue = VecDeque::from([(CompactString::from(path), 0_u32)]);
-    let mut expanded = FxHashSet::default();
+    reached.insert(path);
     let mut edges = Vec::new();
-    let mut guarantee = Guarantee::Exact;
-    let mut escaped_view = false;
+    // Reverse exactness is root-wide, including at depth zero.
+    let edge_guarantee = graph.rdeps_guarantee_for(path)?;
+    let mut guarantee = edge_guarantee;
+    let mut queue = VecDeque::from([(path, 0_u32)]);
     while let Some((current, distance)) = queue.pop_front() {
-        if !expanded.insert(current.clone()) {
-            continue;
-        }
-        if graph_path_escapes_view(root, current.as_str(), caller_view) {
-            escaped_view = true;
-            continue;
+        if distance == depth {
+            break;
         }
         let remaining = MAX_GRAPH_RESULTS as usize - edges.len();
-        let rdeps = graph.rdeps_bounded(current.as_str(), remaining.saturating_add(1))?;
-        if rdeps.edges.len() > remaining {
+        let incoming = graph.incoming_edges_bounded(current, remaining + 1)?;
+        if incoming.len() > remaining {
             return None;
         }
-        guarantee = weakest_guarantee(guarantee, rdeps.guarantee);
-        for edge in rdeps.edges {
-            if edges.len() >= MAX_GRAPH_RESULTS as usize {
-                return None;
-            }
-            if graph_path_escapes_view(root, edge.from.as_str(), caller_view) {
-                escaped_view = true;
+        for edge in incoming {
+            if graph_path_escapes_view(root, edge.from, caller_view) {
+                guarantee = Guarantee::Approximate;
                 continue;
             }
-            reached.insert(edge.from.clone());
-            if distance + 1 < depth {
-                queue.push_back((edge.from.clone(), distance + 1));
+            if reached.insert(edge.from) && distance + 1 < depth {
+                queue.push_back((edge.from, distance + 1));
             }
-            edges.push((edge, rdeps.guarantee));
+            edges.push((edge, edge_guarantee));
         }
     }
-    if escaped_view {
-        guarantee = Guarantee::Approximate;
-    }
-    Some(TraversedEdges {
+    Some(Traversal {
+        paths: reached.into_iter().collect(),
         edges,
         guarantee,
-        coverage: coverage_for_paths(graph, &reached),
     })
 }
 
-fn traverse_neighborhood(
-    graph: &ModuleGraph,
+fn traverse_neighborhood<'a>(
+    graph: &'a ModuleGraph,
     root: &Path,
-    path: &str,
+    path: &'a str,
     depth: u32,
     caller_view: Option<&FxHashSet<CompactString>>,
-) -> Option<TraversedNeighborhood> {
-    graph.node(path)?;
+) -> Option<Traversal<'a>> {
     let mut reached = FxHashSet::default();
-    reached.insert(CompactString::from(path));
-    let mut queue = VecDeque::from([(CompactString::from(path), 0_u32)]);
+    reached.insert(path);
+    let mut queue = VecDeque::from([(path, 0_u32)]);
     let mut escaped_view = false;
 
     while let Some((current, distance)) = queue.pop_front() {
         if distance == depth {
             continue;
         }
-        if graph_path_escapes_view(root, current.as_str(), caller_view) {
-            escaped_view = true;
-            continue;
-        }
-
-        let deps = graph.deps(current.as_str())?;
-        for edge in deps.edges {
-            let EdgeTargetOwned::Path(target) = edge.to else {
+        for edge in graph.outgoing_edges(current)? {
+            let EdgeTargetRef::Path(target) = edge.to else {
                 continue;
             };
-            if graph_path_escapes_view(root, target.as_str(), caller_view) {
+            if graph_path_escapes_view(root, target, caller_view) {
                 escaped_view = true;
                 continue;
             }
             if reached.len() >= MAX_GRAPH_RESULTS as usize {
                 return None;
             }
-            if reached.insert(target.clone()) {
+            if reached.insert(target) && distance + 1 < depth {
                 queue.push_back((target, distance + 1));
             }
         }
 
         let remaining = MAX_GRAPH_RESULTS as usize - reached.len();
-        let rdeps = graph.rdeps_bounded(current.as_str(), remaining.saturating_add(1))?;
-        if rdeps.edges.len() > remaining {
+        let incoming = graph.incoming_edges_bounded(current, remaining + 1)?;
+        if incoming.len() > remaining {
             return None;
         }
-        for edge in rdeps.edges {
-            if graph_path_escapes_view(root, edge.from.as_str(), caller_view) {
+        for edge in incoming {
+            if graph_path_escapes_view(root, edge.from, caller_view) {
                 escaped_view = true;
                 continue;
             }
             if reached.len() >= MAX_GRAPH_RESULTS as usize {
                 return None;
             }
-            if reached.insert(edge.from.clone()) {
+            if reached.insert(edge.from) && distance + 1 < depth {
                 queue.push_back((edge.from, distance + 1));
             }
         }
     }
 
-    let mut nodes: Vec<_> = reached.iter().cloned().collect();
+    let mut nodes: Vec<_> = reached.iter().copied().collect();
     nodes.sort_unstable();
     let mut edges = Vec::new();
     let mut guarantee = Guarantee::Exact;
     for source in &nodes {
-        let deps = graph.deps(source.as_str())?;
-        guarantee = weakest_guarantee(guarantee, deps.guarantee);
+        let source_guarantee = graph.deps_guarantee_for(source)?;
+        guarantee = weakest_guarantee(guarantee, source_guarantee);
         if depth == 0 {
             continue;
         }
@@ -2454,15 +2393,14 @@ fn traverse_neighborhood(
         }
         let remaining = MAX_GRAPH_RESULTS as usize - edges.len();
         edges.extend(
-            deps.edges
+            graph
+                .outgoing_edges(source)?
                 .into_iter()
                 .filter_map(|edge| {
-                    let EdgeTargetOwned::Path(target) = &edge.to else {
+                    let EdgeTargetRef::Path(target) = edge.to else {
                         return None;
                     };
-                    reached
-                        .contains(target.as_str())
-                        .then_some((edge, deps.guarantee))
+                    reached.contains(target).then_some((edge, source_guarantee))
                 })
                 .take(remaining),
         );
@@ -2474,63 +2412,56 @@ fn traverse_neighborhood(
         guarantee = Guarantee::Approximate;
     }
 
-    Some(TraversedNeighborhood {
-        nodes,
+    Some(Traversal {
+        paths: nodes,
         edges,
         guarantee,
-        coverage: coverage_for_paths(graph, &reached),
     })
 }
 
-fn coverage_for_paths(graph: &ModuleGraph, paths: &FxHashSet<CompactString>) -> Coverage {
-    let mut ordered: Vec<_> = paths.iter().collect();
-    ordered.sort_unstable();
-    let mut coverage = Coverage::default();
-    for path in ordered {
-        let Some(node) = graph.node(path) else {
-            continue;
-        };
-        match &node.state {
-            NodeState::Analyzed {
-                content_hash,
-                has_opaque_imports,
-                ..
-            } => {
+/// Normalize paths and format IDs once per reached node, not once per edge.
+fn query_nodes<'a>(
+    root: &Path,
+    state: &RootState,
+    paths: &mut [&'a str],
+    include_basis: bool,
+) -> (FxHashMap<&'a str, GraphNode>, GraphCoverage) {
+    let mut nodes = FxHashMap::default();
+    nodes.reserve(paths.len());
+    let mut coverage = GraphCoverage {
+        analyzed: 0,
+        stubs: 0,
+        basis: Vec::new(),
+    };
+    if include_basis {
+        paths.sort_unstable();
+    }
+    for &path in paths.iter() {
+        let module = state.graph.node(path).expect("reached node must exist");
+        let node = graph_node(root, &state.index, module);
+        match &module.state {
+            NodeState::Analyzed { content_hash, .. } => {
                 coverage.analyzed += 1;
-                coverage.opaque_files += u64::from(*has_opaque_imports);
-                coverage.basis.push((node.path.clone(), *content_hash));
+                if include_basis {
+                    coverage.basis.push(GraphBasisEntry {
+                        path: node.path.clone(),
+                        content_hash_hex: content_hash_hex(*content_hash),
+                    });
+                }
             }
             NodeState::Stub => coverage.stubs += 1,
         }
+        nodes.insert(path, node);
     }
-    coverage
+    (nodes, coverage)
 }
 
-fn graph_coverage(root: &Path, coverage: Coverage, include_basis: bool) -> GraphCoverage {
-    GraphCoverage {
-        analyzed: coverage.analyzed,
-        stubs: coverage.stubs,
-        basis: if include_basis {
-            coverage
-                .basis
-                .into_iter()
-                .map(|(path, hash)| GraphBasisEntry {
-                    path: absolute_graph_path(root, path.as_str()).to_string(),
-                    content_hash_hex: content_hash_hex(hash),
-                })
-                .collect()
-        } else {
-            Vec::new()
-        },
-    }
-}
-
-fn query_graph_node(
+fn query_graph_node<'a>(
     root: &Path,
-    state: &RootState,
+    state: &'a RootState,
     requested_path: &str,
     filter: &Option<FxHashSet<CompactString>>,
-) -> ToolResult<(CompactString, GraphNode)> {
+) -> ToolResult<&'a str> {
     let (absolute, relative) = query_path(root, requested_path)?;
     if filter
         .as_ref()
@@ -2538,24 +2469,20 @@ fn query_graph_node(
     {
         return Err(ToolError::not_found(absolute.display().to_string()));
     }
-    let absolute = CompactString::from(
-        absolute
-            .to_str()
-            .expect("classified graph query paths are UTF-8"),
-    );
+    let absolute = absolute
+        .to_str()
+        .expect("classified graph query paths are UTF-8");
     let module = state
         .graph
-        .node(absolute.as_str())
+        .node(absolute)
         .ok_or_else(|| ToolError::not_found(absolute.to_string()))?;
     if !matches!(module.state, NodeState::Analyzed { .. }) {
         return Err(ToolError::not_found(absolute.to_string()));
     }
-    let node = graph_node(root, &state.index, module)
-        .ok_or_else(|| ToolError::not_found(absolute.to_string()))?;
-    Ok((absolute, node))
+    Ok(module.path.as_str())
 }
 
-fn graph_node(root: &Path, index: &SymbolIndex, node: &ModuleNode) -> Option<GraphNode> {
+fn graph_node(root: &Path, index: &SymbolIndex, node: &ModuleNode) -> GraphNode {
     let absolute = absolute_graph_path(root, node.path.as_str());
     let relative = relative_path(root, Path::new(absolute.as_str()));
     let (content_hash, language, indexed) = match &node.state {
@@ -2580,12 +2507,12 @@ fn graph_node(root: &Path, index: &SymbolIndex, node: &ModuleNode) -> Option<Gra
     let prefix = relative
         .as_ref()
         .map_or_else(|| absolute.as_str(), CompactString::as_str);
-    Some(GraphNode {
+    GraphNode {
         path: absolute.to_string(),
         node_id: node_id(prefix, content_hash),
         language,
         indexed,
-    })
+    }
 }
 
 enum MappedDepEdge {
@@ -2594,50 +2521,36 @@ enum MappedDepEdge {
 }
 
 fn map_dep_edge(
-    root: &Path,
-    state: &RootState,
-    edge: DepEdge,
+    nodes: &FxHashMap<&str, GraphNode>,
+    edge: DepEdgeRef<'_>,
     guarantee: Guarantee,
 ) -> MappedDepEdge {
-    let from_node_id = graph_node_id(root, state, edge.from.as_str())
-        .expect("dependency edge source must refer to a graph node");
     let (to, to_node_id, to_kind) = match edge.to {
-        EdgeTargetOwned::Path(path) => (
-            absolute_graph_path(root, path.as_str()).to_string(),
-            Some(
-                graph_node_id(root, state, path.as_str())
-                    .expect("dependency edge target must refer to a graph node"),
-            ),
-            "path",
-        ),
-        EdgeTargetOwned::External(package) => (package.to_string(), None, "external"),
-        EdgeTargetOwned::Unresolved(reason) => {
+        EdgeTargetRef::Path(path) => {
+            let target = &nodes[path];
+            (target.path.clone(), Some(target.node_id.clone()), "path")
+        }
+        EdgeTargetRef::External(package) => (package.to_owned(), None, "external"),
+        EdgeTargetRef::Unresolved(reason) => {
             return MappedDepEdge::Unresolved(GraphUnresolvedImport {
-                specifier: edge.specifier.to_string(),
-                line: u64::from(edge.line),
-                reason: unresolved_reason(&reason),
+                specifier: edge.raw.specifier.to_string(),
+                line: u64::from(edge.raw.line),
+                reason: unresolved_reason(reason),
             });
         }
     };
+    let source = &nodes[edge.from];
     MappedDepEdge::Resolved(GraphDepEdge {
-        from: absolute_graph_path(root, edge.from.as_str()).to_string(),
-        from_node_id,
+        from: source.path.clone(),
+        from_node_id: source.node_id.clone(),
         to,
         to_node_id,
         to_kind: to_kind.to_owned(),
-        specifier: edge.specifier.to_string(),
-        kind: import_kind(edge.kind).to_owned(),
-        line: u64::from(edge.line),
+        specifier: edge.raw.specifier.to_string(),
+        kind: import_kind(edge.raw.kind).to_owned(),
+        line: u64::from(edge.raw.line),
         guarantee: wire_guarantee(guarantee),
     })
-}
-
-fn graph_node_id(root: &Path, state: &RootState, path: &str) -> Option<String> {
-    state
-        .graph
-        .node(path)
-        .and_then(|node| graph_node(root, &state.index, node))
-        .map(|node| node.node_id)
 }
 
 fn unresolved_reason(reason: &UnresolvedReason) -> String {
@@ -2771,7 +2684,7 @@ fn verify_rdeps_query(
     freshness: Freshness,
     cancel: &CancelToken,
 ) -> ToolResult<GraphResult> {
-    let caller_view = query_filter(root_path, &params.files, None)?;
+    let caller_view = query_filter(root_path, &params.files)?;
     let (target, target_relative) = query_path(root_path, requested_path)?;
     if caller_view
         .as_ref()
@@ -3148,7 +3061,7 @@ fn approximate_rdep_entry(
     let node = state
         .graph
         .node(absolute.as_str())
-        .and_then(|node| graph_node(root_path, &state.index, node))
+        .map(|node| graph_node(root_path, &state.index, node))
         .unwrap_or_else(|| {
             let relative = relative_path(root_path, &candidate.path);
             let hash = relative
@@ -3824,11 +3737,7 @@ fn language_statuses(index: &SymbolIndex, registry: &LanguageRegistry) -> Vec<Gr
     statuses
 }
 
-fn query_filter(
-    root: &Path,
-    files: &[String],
-    excluded: Option<&FxHashSet<CompactString>>,
-) -> ToolResult<Option<FxHashSet<CompactString>>> {
+fn query_filter(root: &Path, files: &[String]) -> ToolResult<Option<FxHashSet<CompactString>>> {
     if files.is_empty() {
         return Ok(None);
     }
@@ -3836,12 +3745,7 @@ fn query_filter(
         .iter()
         .map(|path| caller_universe_path(root, path).map(|(_, relative)| relative))
         .collect::<ToolResult<FxHashSet<_>>>()
-        .map(|mut allowed| {
-            if let Some(excluded) = excluded {
-                allowed.retain(|path| !excluded.contains(path));
-            }
-            Some(allowed)
-        })
+        .map(Some)
 }
 
 fn sweep_key(root: &Path, params: &GraphParams) -> SweepKey {

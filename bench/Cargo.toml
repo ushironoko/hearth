@@ -48,5 +48,9 @@ name = "bash_bench"
 harness = false
 
 [[bench]]
+name = "graph_depth_bench"
+harness = false
+
+[[bench]]
 name = "graph_rdeps_bench"
 harness = false
