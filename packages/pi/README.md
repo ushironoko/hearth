@@ -2,7 +2,7 @@
 
 A [Pi package](https://pi.dev/) that runs one resident Hearth engine in the Pi
 process. No daemon, second extension, or Rust build is required. It uses the
-published `@hearthdev/napi` 0.3.6 addon rather than a local build of the Rust
+published `@hearthdev/napi` 0.3.7 addon rather than a local build of the Rust
 workspace. Tested with Pi 1.10.0 on Node.js 22.19+; the addon supports macOS
 and glibc Linux on x64 and arm64.
 

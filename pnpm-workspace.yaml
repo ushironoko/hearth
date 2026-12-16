@@ -8,11 +8,11 @@ saveExact: true
 # Allow this verified first-party release during pnpm's 24-hour waiting period.
 # Keep the age check for all other versions, including future NAPI releases.
 minimumReleaseAgeExclude:
-  - "@hearthdev/napi@0.3.6"
-  - "@hearthdev/napi-darwin-arm64@0.3.6"
-  - "@hearthdev/napi-darwin-x64@0.3.6"
-  - "@hearthdev/napi-linux-arm64-gnu@0.3.6"
-  - "@hearthdev/napi-linux-x64-gnu@0.3.6"
+  - "@hearthdev/napi@0.3.7"
+  - "@hearthdev/napi-darwin-arm64@0.3.7"
+  - "@hearthdev/napi-darwin-x64@0.3.7"
+  - "@hearthdev/napi-linux-arm64-gnu@0.3.7"
+  - "@hearthdev/napi-linux-x64-gnu@0.3.7"
 
 # protobufjs only warns about version ranges; no build artifacts are needed.
 allowBuilds:
